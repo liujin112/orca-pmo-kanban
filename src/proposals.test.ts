@@ -1,16 +1,19 @@
 import { assert, test } from 'orca/testing'
 import {
   buildBotSendArgs,
+  countActivePmoItems,
   expandHomePath,
   extractPmoFeedFromItemShow,
   extractPmoProposalsBlock,
+  followUpDismissKey,
+  isFollowUpDismissed,
   isHiddenPmoCarrier,
   isPmoFeedItem,
   loadPmoFeed,
   parsePmoFeed,
   partitionPmoCarriers
 } from './proposals'
-import type { Board } from './protocol'
+import type { Board, ProposalsPayload } from './protocol'
 import { NOW, item } from './test-fixtures'
 import { buildKanbanView, buildSwimlanesView, buildView, DEFAULT_OPEN } from './web/view'
 
@@ -310,4 +313,219 @@ test('buildBotSendArgs constructs safe argument arrays with no shell interpolati
   })
   assert.deepEqual(remoteOnArgs.slice(-2), ['--on', 'gpu-box'])
   assert.ok(!remoteOnArgs.includes('--environment'))
+})
+
+test('parsePmoFeed parses and sanitizes 3-part briefing fields (inProgress, followUps, rationale) with v1 backward compatibility', () => {
+  // 1. Legacy v1 payload without new fields defaults inProgress & followUps to []
+  const legacy = parsePmoFeed(VALID_FEED_OBJ)
+  assert.equal(legacy.ok, true)
+  if (!legacy.ok) return
+  assert.deepEqual(legacy.feed.inProgress, [])
+  assert.deepEqual(legacy.feed.followUps, [])
+  assert.equal(legacy.feed.proposals[0]!.rationale, undefined)
+
+  // 2. Full 3-part briefing with sanitization, deduplication, and rationale
+  const briefing = parsePmoFeed({
+    version: 1,
+    generatedAt: '2026-12-16T18:15:00Z',
+    windowLabel: 'Evening Briefing',
+    summary: 'Mainlines steady; two follow-ups to check.',
+    alerts: [],
+    inProgress: [
+      {
+        id: 'm1',
+        mainline: 'Data Pipeline',
+        status: 'on_track',
+        summary: 'Batch 2/3 completed cleanly.',
+        bot: 'data-bot'
+      },
+      {
+        id: 'm1',
+        mainline: 'Duplicate ID skipped',
+        status: 'blocked',
+        summary: 'Should be ignored'
+      },
+      {
+        mainline: 'Paper Submission',
+        status: 'unknown_status_sanitized',
+        summary: 'Drafting appendix tables.'
+      },
+      {
+        id: 'm3',
+        mainline: 'Release Cut',
+        status: 'attention',
+        summary: 'Waiting on one flaky check.'
+      },
+      { id: 'bad-missing-summary', mainline: 'Incomplete', status: 'done' },
+      'not-an-object'
+    ],
+    followUps: [
+      {
+        id: 'f1',
+        kind: 'next',
+        title: 'Verify final eval numbers',
+        detail: 'Check metrics table before freezing release.',
+        bot: 'research-bot',
+        source: 'After #74 completed'
+      },
+      {
+        id: 'f1',
+        kind: 'watch',
+        title: 'Duplicate follow-up ignored',
+        detail: 'Should be skipped'
+      },
+      {
+        kind: 'watch',
+        title: 'Monitor GPU queue spikes',
+        detail: 'Peak hours expected after 21:00.'
+      },
+      {
+        id: 'f3',
+        kind: 'invalid_kind_fallback',
+        title: 'Confirm changelog',
+        detail: ''
+      },
+      { id: 'bad-missing-title', kind: 'next', detail: 'No title' }
+    ],
+    proposals: [
+      {
+        id: 'p-with-rationale',
+        category: 'cpu',
+        usesGpu: false,
+        title: 'Audit test edge cases',
+        goal: 'Close remaining parser coverage gaps',
+        bot: 'research-bot',
+        eta: '约 30 分钟',
+        deliverable: 'Coverage report',
+        rationale: 'Tests are fast and unblock tomorrow release',
+        prompt: 'Audit parser edge cases and summarize gaps.'
+      }
+    ]
+  })
+  assert.equal(briefing.ok, true)
+  if (!briefing.ok) return
+  assert.equal(briefing.feed.inProgress?.length, 3)
+  assert.deepEqual(briefing.feed.inProgress?.[0], {
+    id: 'm1',
+    mainline: 'Data Pipeline',
+    status: 'on_track',
+    summary: 'Batch 2/3 completed cleanly.',
+    bot: 'data-bot'
+  })
+  assert.equal(briefing.feed.inProgress?.[1]?.id, 'prog-3')
+  assert.equal(briefing.feed.inProgress?.[1]?.status, 'on_track')
+  assert.equal(briefing.feed.inProgress?.[2]?.status, 'attention')
+
+  assert.equal(briefing.feed.followUps?.length, 3)
+  assert.deepEqual(briefing.feed.followUps?.[0], {
+    id: 'f1',
+    kind: 'next',
+    title: 'Verify final eval numbers',
+    detail: 'Check metrics table before freezing release.',
+    bot: 'research-bot',
+    source: 'After #74 completed'
+  })
+  assert.equal(briefing.feed.followUps?.[1]?.kind, 'watch')
+  assert.equal(briefing.feed.followUps?.[2]?.kind, 'next')
+  assert.equal(briefing.feed.proposals[0]?.rationale, 'Tests are fast and unblock tomorrow release')
+
+  // 3. Briefing-only payload with empty proposals: [] (or omitted proposals) succeeds cleanly
+  const emptyProposals = parsePmoFeed({
+    version: 1,
+    generatedAt: '2026-12-16T18:20:00Z',
+    inProgress: [{ id: 'm1', mainline: 'Docs', status: 'done', summary: 'All merged.' }],
+    followUps: [{ id: 'f1', kind: 'watch', title: 'Watch nightly build', detail: 'Check green at 08:00.' }],
+    proposals: []
+  })
+  assert.equal(emptyProposals.ok, true)
+  if (emptyProposals.ok) {
+    assert.deepEqual(emptyProposals.feed.proposals, [])
+    assert.equal(emptyProposals.feed.inProgress?.length, 1)
+    assert.equal(emptyProposals.feed.followUps?.length, 1)
+  }
+
+  const omittedProposals = parsePmoFeed({
+    version: 1,
+    generatedAt: '2026-12-16T18:20:00Z',
+    followUps: [{ id: 'f1', kind: 'next', title: 'Sign off release', detail: 'Tag once CI passes.' }]
+  })
+  assert.equal(omittedProposals.ok, true)
+  if (omittedProposals.ok) assert.deepEqual(omittedProposals.feed.proposals, [])
+
+  // 4. Rejects non-array inProgress or followUps
+  assert.equal(
+    parsePmoFeed({ version: 1, generatedAt: '2026-12-16T18:20:00Z', inProgress: 'bad', proposals: [] }).ok,
+    false
+  )
+  assert.equal(
+    parsePmoFeed({ version: 1, generatedAt: '2026-12-16T18:20:00Z', followUps: {}, proposals: [] }).ok,
+    false
+  )
+})
+
+test('countActivePmoItems counts undismissed, undispatched proposals plus undismissed followUps', () => {
+  const payload: ProposalsPayload = {
+    loadedAt: NOW,
+    dispatched: { p1: { at: NOW, bot: 'data-bot', title: 'Dispatched run' } },
+    dismissed: ['p2', followUpDismissKey('f1')],
+    feed: {
+      version: 1,
+      generatedAt: '2026-12-16T18:30:00Z',
+      alerts: [],
+      inProgress: [{ id: 'm1', mainline: 'Pipeline', status: 'on_track', summary: 'Running.' }],
+      followUps: [
+        { id: 'f1', kind: 'next', title: 'Dismissed follow-up', detail: '' },
+        { id: 'f2', kind: 'next', title: 'Active follow-up', detail: 'Needs review.' },
+        { id: 'f3', kind: 'watch', title: 'Active watch item', detail: 'Keep an eye on latency.' }
+      ],
+      proposals: [
+        {
+          id: 'p1',
+          category: 'gpu',
+          usesGpu: true,
+          title: 'Dispatched run',
+          goal: 'Already dispatched',
+          bot: 'data-bot',
+          eta: '2h',
+          deliverable: 'Metrics',
+          prompt: 'Run'
+        },
+        {
+          id: 'p2',
+          category: 'cpu',
+          usesGpu: false,
+          title: 'Dismissed task',
+          goal: 'Skipped',
+          bot: 'research-bot',
+          eta: '20m',
+          deliverable: 'Note',
+          prompt: 'Write'
+        },
+        {
+          id: 'p3',
+          category: 'cpu',
+          usesGpu: false,
+          title: 'Active task',
+          goal: 'Pending',
+          bot: 'research-bot',
+          eta: '30m',
+          deliverable: 'Report',
+          prompt: 'Analyze'
+        }
+      ]
+    }
+  }
+
+  assert.equal(isFollowUpDismissed('f1', new Set(payload.dismissed)), true)
+  assert.equal(isFollowUpDismissed('f2', new Set(payload.dismissed)), false)
+  // 1 active proposal (p3) + 2 active follow-ups (f2, f3) = 3
+  assert.equal(countActivePmoItems(payload), 3)
+
+  // Even when proposals is empty, active follow-ups still drive the tab badge count
+  const followUpsOnly: ProposalsPayload = {
+    ...payload,
+    feed: { ...payload.feed!, proposals: [] }
+  }
+  assert.equal(countActivePmoItems(followUpsOnly), 2)
+  assert.equal(countActivePmoItems(null), 0)
 })

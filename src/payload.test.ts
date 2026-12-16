@@ -256,3 +256,68 @@ test('enforceProposalsBudget caps massive PMO proposals feeds strictly <= 128 Ki
   assert.ok(bytes <= MAX_PROPOSALS_BYTES, `Proposals payload ${bytes} exceeded ${MAX_PROPOSALS_BYTES}`)
   assert.ok((bounded.feed?.proposals.length ?? 0) > 0)
 })
+
+test('enforceProposalsBudget caps oversized 3-part PMO briefings (inProgress, followUps, rationale) strictly <= 128 KiB', () => {
+  const hugeBriefing: ProposalsPayload = {
+    loadedAt: NOW,
+    loading: false,
+    error: null,
+    dismissed: Array.from({ length: 120 }, (_, i) => `followup:f-${i}`),
+    dispatched: {},
+    feed: {
+      version: 1,
+      generatedAt: '2026-12-16T18:00:00Z',
+      windowLabel: '晚间简报',
+      summary: '摘要内容'.repeat(200),
+      alerts: Array.from({ length: 25 }, (_, i) => ({
+        level: 'info' as const,
+        text: `提醒 ${i}: ${'警报说明'.repeat(120)}`
+      })),
+      inProgress: Array.from({ length: 60 }, (_, i) => ({
+        id: `m-${i}`,
+        mainline: `主线任务 ${i} ${'标题'.repeat(60)}`,
+        status: i % 2 === 0 ? ('on_track' as const) : ('attention' as const),
+        summary: `当前进展详情 ${i}: ${'进展说明'.repeat(180)}`,
+        bot: 'data-bot'
+      })),
+      followUps: Array.from({ length: 80 }, (_, i) => ({
+        id: `f-${i}`,
+        kind: i % 2 === 0 ? ('next' as const) : ('watch' as const),
+        title: `后续事项 ${i}: ${'待办'.repeat(80)}`,
+        detail: `补充细节 ${i}: ${'详细备注'.repeat(180)}`,
+        bot: 'research-bot',
+        source: `完成 #${i} 后 ${'来源'.repeat(50)}`
+      })),
+      proposals: Array.from({ length: 60 }, (_, i) => ({
+        id: `p-${i}`,
+        category: i % 2 === 0 ? ('gpu' as const) : ('cpu' as const),
+        usesGpu: i % 2 === 0,
+        title: `后台提案 ${i}: ${'任务名称'.repeat(50)}`,
+        rationale: `派发依据 ${i}: ${'原因说明'.repeat(120)}`,
+        goal: '目标'.repeat(200),
+        bot: 'data-bot',
+        eta: '约 2 小时'.repeat(15),
+        deliverable: '产出'.repeat(200),
+        prompt: `执行步骤 ${i}:\n${'指令内容'.repeat(2_000)}`
+      }))
+    }
+  }
+
+  assert.ok(utf8ByteLength(hugeBriefing) > 512 * 1024)
+  const bounded = enforceProposalsBudget(hugeBriefing, MAX_PROPOSALS_BYTES)
+  const bytes = Buffer.byteLength(JSON.stringify(bounded), 'utf8')
+  assert.ok(bytes <= MAX_PROPOSALS_BYTES, `3-part PMO payload ${bytes} exceeded ${MAX_PROPOSALS_BYTES}`)
+  assert.ok((bounded.feed?.inProgress?.length ?? 0) > 0)
+  assert.ok((bounded.feed?.inProgress?.length ?? 0) <= 30)
+  assert.ok((bounded.feed?.followUps?.length ?? 0) > 0)
+  assert.ok((bounded.feed?.followUps?.length ?? 0) <= 40)
+  assert.ok((bounded.feed?.proposals[0]?.rationale?.length ?? 0) <= 240)
+
+  // Tight budget test with briefing-only feed (proposals: []) ensures followUps/inProgress shed cleanly
+  const tightBriefing: ProposalsPayload = {
+    ...hugeBriefing,
+    feed: { ...hugeBriefing.feed!, proposals: [] }
+  }
+  const tightBounded = enforceProposalsBudget(tightBriefing, 8 * 1024)
+  assert.ok(Buffer.byteLength(JSON.stringify(tightBounded), 'utf8') <= 8 * 1024)
+})

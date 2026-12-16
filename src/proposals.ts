@@ -2,11 +2,44 @@
 // `[PMO]` bot items (comments newest-first, then description), dual-source discovery (optional
 // local file + zero-config native Orca item auto-discovery), and `[PMO]` feed-carrier filtering.
 // Browser- and worker-safe (no direct Node built-in imports).
-import type { BotItem, PmoAlert, PmoFeed, PmoProposal, PmoProposalCategory } from './protocol'
+import type {
+  BotItem,
+  PmoAlert,
+  PmoFeed,
+  PmoFollowUpItem,
+  PmoFollowUpKind,
+  PmoProgressItem,
+  PmoProgressStatus,
+  PmoProposal,
+  PmoProposalCategory,
+  ProposalsPayload
+} from './protocol'
 
 export const PMO_TITLE_PREFIX = '[PMO]'
+export const FOLLOWUP_DISMISS_PREFIX = 'followup:'
 export const MAX_PROPOSAL_CANDIDATES = 3
 export const MAX_FEED_FILE_BYTES = 512 * 1024
+
+/** Builds the storage key used in `pmo:dismissed` for a follow-up reminder item. */
+export function followUpDismissKey(id: string): string {
+  return `${FOLLOWUP_DISMISS_PREFIX}${id}`
+}
+
+/** True when a follow-up reminder has been dismissed (supports prefixed and raw IDs). */
+export function isFollowUpDismissed(id: string, dismissed: ReadonlySet<string>): boolean {
+  return dismissed.has(followUpDismissKey(id)) || dismissed.has(id)
+}
+
+/** Counts active actionable PMO items (undismissed, undispatched proposals + undismissed follow-ups). */
+export function countActivePmoItems(payload: ProposalsPayload | null | undefined): number {
+  const feed = payload?.feed
+  if (!feed) return 0
+  const dismissed = new Set(payload?.dismissed ?? [])
+  const dispatched = payload?.dispatched ?? {}
+  const activeProposals = feed.proposals.filter((p) => !dismissed.has(p.id) && !dispatched[p.id]).length
+  const activeFollowUps = (feed.followUps ?? []).filter((f) => !isFollowUpDismissed(f.id, dismissed)).length
+  return activeProposals + activeFollowUps
+}
 
 const FENCE_RE = /(`{3,})[ \t]*pmo-proposals[ \t]*\r?\n([\s\S]*?)\r?\n?[ \t]*\1(?=[ \t]*(?:\r?\n|$))/gi
 
@@ -55,6 +88,8 @@ export function extractPmoProposalsBlock(markdown: string): string | null {
 const str = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null)
 
 const VALID_ALERT_LEVELS = new Set<PmoAlert['level']>(['info', 'warn', 'error'])
+const VALID_PROGRESS_STATUSES = new Set<PmoProgressStatus>(['on_track', 'attention', 'blocked', 'done'])
+const VALID_FOLLOWUP_KINDS = new Set<PmoFollowUpKind>(['next', 'watch'])
 
 export type ParsePmoFeedResult = { ok: true; feed: PmoFeed } | { ok: false; error: string }
 
@@ -104,14 +139,68 @@ export function parsePmoFeed(
     }
   }
 
-  if (!Array.isArray(obj.proposals)) {
+  const inProgress: PmoProgressItem[] = []
+  if (obj.inProgress !== undefined) {
+    if (!Array.isArray(obj.inProgress)) return { ok: false, error: '"inProgress" must be an array.' }
+    const seenProgressIds = new Set<string>()
+    for (let i = 0; i < obj.inProgress.length; i++) {
+      const entry = obj.inProgress[i]
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const row = entry as Record<string, unknown>
+      const mainline = str(row.mainline)
+      const summary = str(row.summary)
+      if (!mainline || !summary) continue
+      const id = str(row.id) ?? `prog-${i + 1}`
+      if (seenProgressIds.has(id)) continue
+      seenProgressIds.add(id)
+      const status =
+        typeof row.status === 'string' && VALID_PROGRESS_STATUSES.has(row.status as PmoProgressStatus)
+          ? (row.status as PmoProgressStatus)
+          : 'on_track'
+      const bot = str(row.bot)
+      const item: PmoProgressItem = { id, mainline, status, summary }
+      if (bot) item.bot = bot
+      inProgress.push(item)
+    }
+  }
+
+  const followUps: PmoFollowUpItem[] = []
+  if (obj.followUps !== undefined) {
+    if (!Array.isArray(obj.followUps)) return { ok: false, error: '"followUps" must be an array.' }
+    const seenFollowUpIds = new Set<string>()
+    for (let i = 0; i < obj.followUps.length; i++) {
+      const entry = obj.followUps[i]
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const row = entry as Record<string, unknown>
+      const title = str(row.title)
+      if (!title) continue
+      const id = str(row.id) ?? `followup-${i + 1}`
+      if (seenFollowUpIds.has(id)) continue
+      seenFollowUpIds.add(id)
+      const kind =
+        typeof row.kind === 'string' && VALID_FOLLOWUP_KINDS.has(row.kind as PmoFollowUpKind)
+          ? (row.kind as PmoFollowUpKind)
+          : 'next'
+      const detail = typeof row.detail === 'string' ? row.detail.trim() : ''
+      const bot = str(row.bot)
+      const source = str(row.source)
+      const item: PmoFollowUpItem = { id, kind, title, detail }
+      if (bot) item.bot = bot
+      if (source) item.source = source
+      followUps.push(item)
+    }
+  }
+
+  const rawProposals =
+    obj.proposals === undefined && (obj.inProgress !== undefined || obj.followUps !== undefined) ? [] : obj.proposals
+  if (!Array.isArray(rawProposals)) {
     return { ok: false, error: 'PMO proposals payload requires a "proposals" array.' }
   }
 
   const seenIds = new Set<string>()
   const proposals: PmoProposal[] = []
-  for (let i = 0; i < obj.proposals.length; i++) {
-    const entry = obj.proposals[i]
+  for (let i = 0; i < rawProposals.length; i++) {
+    const entry = rawProposals[i]
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
       return { ok: false, error: `Proposal #${i + 1} must be an object.` }
     }
@@ -140,6 +229,7 @@ export function parsePmoFeed(
     const goal = typeof row.goal === 'string' ? row.goal.trim() : ''
     const eta = typeof row.eta === 'string' ? row.eta.trim() : ''
     const deliverable = typeof row.deliverable === 'string' ? row.deliverable.trim() : ''
+    const rationale = str(row.rationale)
     const environment =
       row.environment === null
         ? null
@@ -158,6 +248,7 @@ export function parsePmoFeed(
       deliverable,
       prompt
     }
+    if (rationale) proposal.rationale = rationale
     if (environment !== undefined) proposal.environment = environment
     proposals.push(proposal)
   }
@@ -166,6 +257,8 @@ export function parsePmoFeed(
     version: 1,
     generatedAt,
     alerts,
+    inProgress,
+    followUps,
     proposals
   }
   const windowLabel = str(obj.windowLabel)

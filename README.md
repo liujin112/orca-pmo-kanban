@@ -14,7 +14,7 @@ Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a
     - **`Lanes` / `泳道`**:
       - In the narrow sidebar (`< 680 px`): **vertical collapsible swimlane accordion** (`[color dot] Lane Name` + `N needs · M active · K 7d`) with zero cramped horizontal column scrolling.
       - In wide views (`>= 680 px` or `.pmoboard` custom editor tab): automatically expands into full **Status Columns** (`Needs you` | `In progress` | `Waiting` | `Planned` | optional `Done (7d)`) with a clean toggle to **Swimlane × Status Matrix**.
-    - **`PMO` / `提案`**: dedicated evening/weekend background-agent task proposals & alerts tab with one-click **Dispatch** (4-second undo countdown + immediate **Send now**), **Dismiss / Restore**, prompt preview, and **Open Bot Chat**.
+    - **`PMO` / `提案`**: 3-part executive PMO briefing (**In Progress** mainline status, **Next Steps & Watchlist** dismissible follow-ups, and optional **Dispatchable Tasks** with 4-second undo countdown, immediate **Send now**, **Dismiss / Restore**, prompt preview, and **Open Bot Chat**).
   - **Micro Health Pill (~24 px)**: single-line live status (`2 active · 1 idle WT` / `在跑 2 · 闲置WT 1`) with click-to-expand worker & idle-worktree drawer, compact `7d` Done toggle, and collapsible bot/search filter strip.
   - **One-Click Wide Board**: click the expand icon in the top bar (or **`+` → PMO Kanban Board**) to open a full-width `.pmoboard` custom editor tab alongside a collapsible PMO proposals bar.
 - **Universal PMO Proposals Protocol (`PmoFeed` v1)**:
@@ -55,10 +55,35 @@ Have any local or paired-server bot maintain an open item whose title starts wit
 {
   "version": 1,
   "generatedAt": "2026-01-15T17:30:00Z",
-  "windowLabel": "Tonight 17:30 Proposals",
-  "summary": "2 background tasks ready for overnight execution.",
+  "windowLabel": "Evening Briefing",
+  "summary": "Mainlines steady; 1 follow-up and 2 background tasks ready.",
   "alerts": [
     { "level": "warn", "text": "Shared GPU queue is busy until 21:00." }
+  ],
+  "inProgress": [
+    {
+      "id": "m-pipeline",
+      "mainline": "Data Pipeline",
+      "status": "on_track",
+      "summary": "Stage 2 batch finished cleanly; final shard running.",
+      "bot": "data-bot"
+    }
+  ],
+  "followUps": [
+    {
+      "id": "f-review",
+      "kind": "next",
+      "title": "Confirm ablation metrics before release",
+      "detail": "Sign off on the summary table once the final shard lands.",
+      "bot": "research-bot",
+      "source": "After #42 completed"
+    },
+    {
+      "id": "f-watch",
+      "kind": "watch",
+      "title": "Watch evening GPU queue contention",
+      "detail": "Peak load expected between 20:00 and 22:00."
+    }
   ],
   "proposals": [
     {
@@ -66,6 +91,7 @@ Have any local or paired-server bot maintain an open item whose title starts wit
       "category": "gpu",
       "usesGpu": true,
       "title": "Run validation eval sweep",
+      "rationale": "Unblocks tomorrow's checkpoint selection",
       "goal": "Benchmark candidate checkpoints on the standard validation split",
       "bot": "data-bot",
       "eta": "3h",
@@ -88,6 +114,7 @@ Have any local or paired-server bot maintain an open item whose title starts wit
 ```
 ````
 
+- `inProgress`, `followUps`, and `proposals[].rationale` are all optional (backward-compatible with existing v1 feeds), and `proposals` may be `[]` when no background tasks need dispatching.
 - `environment` on each proposal is optional — when omitted, PMO Kanban automatically resolves the target bot's local or paired-server environment from discovered bots (`orca bot list`).
 - Clicking **Dispatch / 派发** starts a 4-second undo countdown (with **Undo** and **Send now**) and dispatches via `orca orchestration send --to bot:<bot> --type handoff --subject '<title>' --body '<prompt>'` (passing `--environment <env>` / `--on <env>` for paired servers).
 
@@ -148,7 +175,7 @@ Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `s
 3. **PMO 任务提案协议**：
    - 零配置跨主机：任意机器人创建标题以 `[PMO]` 开头的事项，并在评论或描述中附上 ` ```pmo-proposals ` JSON 代码块即可自动发现（跨配对远程服务器无需 SSH）。
    - 支持本地文件：也可在插件设置中配置 `pmoFeedPath`（如 `~/.orca/pmo-board.json`）。
-   - 在 **提案** 标签页按 **长耗时 / 占 GPU** 与 **零 GPU / 调研与准备** 分组展示，一键 **派发**（含 4 秒撤回与立即派发）、**跳过 / 恢复** 与跳转机器人对话。
+   - 在 **提案** 标签页按 **在干的事怎么样了**、**后续待办 & 可关注**（支持单项消除与恢复）、**可派发后台任务**（空时自动隐藏；支持一键 **派发** 含 4 秒撤回与立即派发、**跳过 / 恢复** 与跳转机器人对话）三段式清晰展示。
 
 ## What It Is Allowed to Do
 

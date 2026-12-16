@@ -14,6 +14,8 @@ import type {
   LinkedPr,
   PmoAlert,
   PmoFeed,
+  PmoFollowUpItem,
+  PmoProgressItem,
   PmoProposal,
   ProposalsPayload,
   WorkspaceHealth
@@ -357,6 +359,8 @@ export function toCachedBoardSnapshot(board: Board): Board {
 
 const MAX_PROPOSALS_COUNT = 50
 const MAX_PROPOSAL_ALERTS = 20
+const MAX_PMO_PROGRESS_ITEMS = 30
+const MAX_PMO_FOLLOWUP_ITEMS = 40
 
 function trimPmoProposal(proposal: PmoProposal, compact: boolean): PmoProposal {
   const out: PmoProposal = {
@@ -369,6 +373,9 @@ function trimPmoProposal(proposal: PmoProposal, compact: boolean): PmoProposal {
     deliverable: truncateText(proposal.deliverable, compact ? 160 : 320),
     prompt: truncateText(proposal.prompt, compact ? 1_200 : 4_000)
   }
+  if (typeof proposal.rationale === 'string') {
+    out.rationale = truncateText(proposal.rationale, compact ? 140 : 240)
+  }
   return out
 }
 
@@ -376,11 +383,42 @@ function trimPmoAlert(alert: PmoAlert, compact: boolean): PmoAlert {
   return { level: alert.level, text: truncateText(alert.text, compact ? 160 : 320) }
 }
 
+function trimPmoProgress(item: PmoProgressItem, compact: boolean): PmoProgressItem {
+  const out: PmoProgressItem = {
+    id: truncateText(item.id, 120),
+    mainline: truncateText(item.mainline, compact ? 80 : 120),
+    status: item.status,
+    summary: truncateText(item.summary, compact ? 180 : 320)
+  }
+  if (typeof item.bot === 'string' && item.bot.trim()) out.bot = truncateText(item.bot, 80)
+  return out
+}
+
+function trimPmoFollowUp(item: PmoFollowUpItem, compact: boolean): PmoFollowUpItem {
+  const out: PmoFollowUpItem = {
+    id: truncateText(item.id, 120),
+    kind: item.kind,
+    title: truncateText(item.title, compact ? 120 : 200),
+    detail: truncateText(item.detail, compact ? 180 : 320)
+  }
+  if (typeof item.bot === 'string' && item.bot.trim()) out.bot = truncateText(item.bot, 80)
+  if (typeof item.source === 'string' && item.source.trim()) {
+    out.source = truncateText(item.source, compact ? 60 : 100)
+  }
+  return out
+}
+
 function trimPmoFeed(feed: PmoFeed, compact: boolean): PmoFeed {
   const trimmed: PmoFeed = {
     ...feed,
     alerts: feed.alerts.slice(0, MAX_PROPOSAL_ALERTS).map((alert) => trimPmoAlert(alert, compact)),
     proposals: feed.proposals.slice(0, MAX_PROPOSALS_COUNT).map((proposal) => trimPmoProposal(proposal, compact))
+  }
+  if (feed.inProgress !== undefined) {
+    trimmed.inProgress = feed.inProgress.slice(0, MAX_PMO_PROGRESS_ITEMS).map((item) => trimPmoProgress(item, compact))
+  }
+  if (feed.followUps !== undefined) {
+    trimmed.followUps = feed.followUps.slice(0, MAX_PMO_FOLLOWUP_ITEMS).map((item) => trimPmoFollowUp(item, compact))
   }
   if (trimmed.windowLabel) trimmed.windowLabel = truncateText(trimmed.windowLabel, 120)
   if (trimmed.summary) trimmed.summary = truncateText(trimmed.summary, compact ? 200 : 400)
@@ -403,17 +441,37 @@ export function enforceProposalsBudget(payload: ProposalsPayload, maxBytes = MAX
     current = { ...current, feed: compactFeed }
     if (utf8ByteLength(current) <= maxBytes) return current
 
-    current = fitPrefix(compactFeed.proposals, maxBytes, (proposals) => ({
-      ...current,
-      feed: { ...compactFeed, proposals }
-    })).payload
-    if (utf8ByteLength(current) <= maxBytes) return current
+    if (compactFeed.proposals.length) {
+      current = fitPrefix(compactFeed.proposals, maxBytes, (proposals) => ({
+        ...current,
+        feed: { ...compactFeed, proposals }
+      })).payload
+      if (utf8ByteLength(current) <= maxBytes) return current
+    }
+
+    if (current.feed?.followUps?.length) {
+      const feedAfterProposals = current.feed
+      current = fitPrefix(feedAfterProposals.followUps!, maxBytes, (followUps) => ({
+        ...current,
+        feed: { ...feedAfterProposals, followUps }
+      })).payload
+      if (utf8ByteLength(current) <= maxBytes) return current
+    }
+
+    if (current.feed?.inProgress?.length) {
+      const feedAfterFollowUps = current.feed
+      current = fitPrefix(feedAfterFollowUps.inProgress!, maxBytes, (inProgress) => ({
+        ...current,
+        feed: { ...feedAfterFollowUps, inProgress }
+      })).payload
+      if (utf8ByteLength(current) <= maxBytes) return current
+    }
 
     if (current.feed && current.feed.alerts.length) {
-      const feed2 = current.feed
-      current = fitPrefix(feed2.alerts, maxBytes, (alerts) => ({
+      const feedAfterProgress = current.feed
+      current = fitPrefix(feedAfterProgress.alerts, maxBytes, (alerts) => ({
         ...current,
-        feed: { ...feed2, alerts }
+        feed: { ...feedAfterProgress, alerts }
       })).payload
       if (utf8ByteLength(current) <= maxBytes) return current
     }

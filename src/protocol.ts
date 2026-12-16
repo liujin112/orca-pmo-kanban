@@ -148,6 +148,27 @@ export type PmoAlert = {
   text: string
 }
 
+export type PmoProgressStatus = 'on_track' | 'attention' | 'blocked' | 'done'
+
+export type PmoProgressItem = {
+  id: string
+  mainline: string
+  status: PmoProgressStatus
+  summary: string
+  bot?: string
+}
+
+export type PmoFollowUpKind = 'next' | 'watch'
+
+export type PmoFollowUpItem = {
+  id: string
+  kind: PmoFollowUpKind
+  title: string
+  detail: string
+  bot?: string
+  source?: string
+}
+
 export type PmoProposal = {
   id: string
   category: PmoProposalCategory
@@ -159,6 +180,7 @@ export type PmoProposal = {
   eta: string
   deliverable: string
   prompt: string
+  rationale?: string
 }
 
 export type PmoFeed = {
@@ -167,6 +189,8 @@ export type PmoFeed = {
   windowLabel?: string
   summary?: string
   alerts: PmoAlert[]
+  inProgress?: PmoProgressItem[]
+  followUps?: PmoFollowUpItem[]
   proposals: PmoProposal[]
   source?: 'file' | 'item'
   sourceRef?: string

@@ -327,12 +327,24 @@ const en = {
       compactDone: (count: number) => `${count} 7d`
     },
     pmo: {
-      defaultTitle: 'PMO Proposals',
-      loading: 'Loading proposals…',
+      defaultTitle: 'PMO Briefing',
+      loading: 'Loading PMO briefing…',
+      inProgressHeading: 'In Progress',
+      followUpsHeading: 'Next Steps & Watchlist',
+      proposalsHeading: 'Dispatchable Tasks',
+      progressStatus: {
+        on_track: 'On track',
+        attention: 'Attention',
+        blocked: 'Blocked',
+        done: 'Done'
+      },
+      nextTag: 'Next',
+      watchTag: 'Watch',
       gpuGroup: 'Long-Running / GPU',
       cpuGroup: 'Zero-GPU / Research & Prep',
       gpuTag: 'GPU',
       cpuTag: '0-GPU',
+      rationaleLabel: 'Why now',
       goalLabel: 'Goal',
       deliverableLabel: 'Deliverable',
       previewPrompt: 'Preview prompt',
@@ -344,6 +356,7 @@ const en = {
       dispatched: 'Dispatched',
       dispatchedAt: (when: string) => `Dispatched ${when}`,
       dismiss: 'Dismiss',
+      dismissFollowUp: 'Dismiss reminder',
       restore: 'Restore',
       dismissedCount: (count: number) => `${count} dismissed`,
       openBotChat: (bot: string) => `Open ${bot}'s chat`,
@@ -353,11 +366,18 @@ const en = {
       sourceFile: 'Local file',
       updatedAgo: (when: string) => `Updated ${when}`,
       wideBarLabel: (count: number, label: string) => `${label} · ${count} ${plural(count, 'proposal', 'proposals')}`,
+      wideBarBriefing: (proposals: number, followUps: number, inProgress: number, label: string) => {
+        const parts: string[] = []
+        if (inProgress > 0) parts.push(`${inProgress} in progress`)
+        if (followUps > 0) parts.push(`${followUps} ${plural(followUps, 'follow-up', 'follow-ups')}`)
+        if (proposals > 0) parts.push(`${proposals} ${plural(proposals, 'task', 'tasks')}`)
+        return parts.length ? `${label} · ${parts.join(' · ')}` : label
+      },
       openTab: 'Open PMO tab',
-      emptyTitle: 'No active PMO proposals',
+      emptyTitle: 'No active PMO briefing',
       emptyHint:
         'Publish a bot item titled "[PMO] ..." with a ```pmo-proposals JSON block (works across paired servers automatically), or set pmoFeedPath in plugin settings.',
-      emptyAllHandled: 'All proposals in this feed have been dispatched or dismissed.'
+      emptyAllHandled: 'All PMO items in this briefing have been handled.'
     }
   }
 }
@@ -637,12 +657,24 @@ const zh: Strings = {
       compactDone: (count) => `${count}完`
     },
     pmo: {
-      defaultTitle: 'PMO 任务提案',
-      loading: '正在加载提案…',
+      defaultTitle: 'PMO 简报',
+      loading: '正在加载 PMO 简报…',
+      inProgressHeading: '在干的事怎么样了',
+      followUpsHeading: '后续待办 & 可关注',
+      proposalsHeading: '可派发后台任务',
+      progressStatus: {
+        on_track: '正常',
+        attention: '关注',
+        blocked: '阻塞',
+        done: '已完成'
+      },
+      nextTag: '下一步',
+      watchTag: '可关注',
       gpuGroup: '长耗时 / 占 GPU',
       cpuGroup: '零 GPU / 调研与准备',
       gpuTag: 'GPU',
-      cpuTag: '0-GPU',
+      cpuTag: '零GPU',
+      rationaleLabel: '依据',
       goalLabel: '目标',
       deliverableLabel: '产出',
       previewPrompt: '查看指令',
@@ -654,6 +686,7 @@ const zh: Strings = {
       dispatched: '已派发',
       dispatchedAt: (when) => `已于 ${when} 派发`,
       dismiss: '跳过',
+      dismissFollowUp: '已知晓 / 跳过',
       restore: '恢复',
       dismissedCount: (count) => `已跳过 ${count} 项`,
       openBotChat: (bot) => `打开 ${bot} 的对话`,
@@ -663,11 +696,18 @@ const zh: Strings = {
       sourceFile: '本地文件',
       updatedAgo: (when) => `更新于 ${when}`,
       wideBarLabel: (count, label) => `${label} · ${count} 条待派发`,
+      wideBarBriefing: (proposals, followUps, inProgress, label) => {
+        const parts: string[] = []
+        if (inProgress > 0) parts.push(`进行中 ${inProgress}`)
+        if (followUps > 0) parts.push(`后续 ${followUps}`)
+        if (proposals > 0) parts.push(`待派发 ${proposals}`)
+        return parts.length ? `${label} · ${parts.join(' · ')}` : label
+      },
       openTab: '查看提案',
-      emptyTitle: '暂无活跃 PMO 提案',
+      emptyTitle: '暂无活跃 PMO 简报',
       emptyHint:
         '发布标题以 [PMO] 开头并包含 ```pmo-proposals JSON 代码块的机器人事项（跨配对服务器自动发现），或在插件设置中指定 pmoFeedPath 本地文件。',
-      emptyAllHandled: '当前批次提案已全部派发或跳过。'
+      emptyAllHandled: '本期简报中的事项已全部处理。'
     }
   }
 }

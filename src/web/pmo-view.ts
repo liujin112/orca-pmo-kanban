@@ -1,9 +1,13 @@
-// PMO Proposals Tab (`PMO` / `提案`) and wide `.pmoboard` collapsible proposals bar.
-// Fits cleanly at 320px narrow sidebar width and expands into a crisp two-column grid on wide views.
+// PMO Briefing & Proposals Tab (`PMO` / `提案`) and wide `.pmoboard` collapsible PMO bar.
+// Structured around 3 executive questions in narrow sidebars (320px) and responsive grids in wide views:
+// 1. In Progress ("how active mainlines are doing")
+// 2. Next Steps & Watchlist ("what still needs attention after completion")
+// 3. Dispatchable Tasks (shown only when proposals exist, with 4-second undo dispatch)
 import { html, useState } from '../vendor/preact.mjs'
 import { ageLabel, whenLabel } from '../items'
 import { t } from '../i18n'
-import type { PmoDispatchedRecord, PmoProposal, ProposalsPayload } from '../protocol'
+import { followUpDismissKey, isFollowUpDismissed } from '../proposals'
+import type { PmoDispatchedRecord, PmoFollowUpItem, PmoProgressItem, PmoProposal, ProposalsPayload } from '../protocol'
 import type { DeliveryState } from './answer-queue'
 
 function formatGeneratedAt(iso: string, now: number): string {
@@ -48,6 +52,116 @@ function CheckIcon() {
   </svg>`
 }
 
+function DismissIcon() {
+  return html`<svg
+    class="icon"
+    width="12"
+    height="12"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="2.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M18 6 6 18" />
+    <path d="m6 6 12 12" />
+  </svg>`
+}
+
+function ProgressCard({ item, onOpenBotChat }: { item: PmoProgressItem; onOpenBotChat: (bot: string) => void }) {
+  const strings = t().panel.pmo
+  return html`<article class=${`pmo-card pmo-progress-card st-${item.status}`}>
+    <div class="pmo-progress-head">
+      <span class=${`pmo-tag st-${item.status}`}>
+        <span class="pmo-status-dot" aria-hidden="true"></span>
+        <span>${strings.progressStatus[item.status]}</span>
+      </span>
+      <h4 class="pmo-progress-title clamp1" title=${item.mainline}>${item.mainline}</h4>
+      ${
+        item.bot
+          ? html`<button
+              type="button"
+              class="pmo-tag bot clickable"
+              title=${strings.openBotChat(item.bot)}
+              aria-label=${strings.openBotChat(item.bot)}
+              onClick=${() => onOpenBotChat(item.bot!)}
+            >
+              <span class="pmo-tag-text">${item.bot}</span>
+            </button>`
+          : null
+      }
+    </div>
+    <p class="pmo-brief-text">${item.summary}</p>
+  </article>`
+}
+
+function FollowUpCard({
+  item,
+  onDismiss,
+  onOpenBotChat
+}: {
+  item: PmoFollowUpItem
+  onDismiss: () => void
+  onOpenBotChat: (bot: string) => void
+}) {
+  const strings = t().panel.pmo
+  return html`<article class=${`pmo-card pmo-followup-card kind-${item.kind}`}>
+    <div class="pmo-followup-top">
+      <div class="pmo-card-meta">
+        <span class=${`pmo-tag kind-${item.kind}`}>${item.kind === 'next' ? strings.nextTag : strings.watchTag}</span>
+        ${
+          item.bot
+            ? html`<button
+                type="button"
+                class="pmo-tag bot clickable"
+                title=${strings.openBotChat(item.bot)}
+                aria-label=${strings.openBotChat(item.bot)}
+                onClick=${() => onOpenBotChat(item.bot!)}
+              >
+                <span class="pmo-tag-text">${item.bot}</span>
+              </button>`
+            : null
+        }
+        ${
+          item.source
+            ? html`<span class="pmo-tag source" title=${item.source}>
+                <span class="pmo-tag-text">${item.source}</span>
+              </span>`
+            : null
+        }
+      </div>
+      <div class="pmo-followup-actions">
+        ${
+          item.bot
+            ? html`<button
+                type="button"
+                class="icon-button small"
+                title=${strings.openBotChat(item.bot)}
+                aria-label=${strings.openBotChat(item.bot)}
+                onClick=${() => onOpenBotChat(item.bot!)}
+              >
+                <${ChatIcon} />
+              </button>`
+            : null
+        }
+        <button
+          type="button"
+          class="icon-button small"
+          title=${strings.dismissFollowUp}
+          aria-label=${strings.dismissFollowUp}
+          onClick=${onDismiss}
+        >
+          <${DismissIcon} />
+        </button>
+      </div>
+    </div>
+    <h4 class="pmo-card-title clamp2" title=${item.title}>${item.title}</h4>
+    ${item.detail ? html`<p class="pmo-brief-text">${item.detail}</p>` : null}
+  </article>`
+}
+
 function ProposalCard({
   proposal,
   dispatched,
@@ -79,16 +193,37 @@ function ProposalCard({
     <div class="pmo-card-head">
       <h4 class="pmo-card-title clamp2" title=${proposal.title}>${proposal.title}</h4>
     </div>
-    <div class="pmo-tags">
-      <span class="pmo-tag bot">${proposal.bot}</span>
+    <div class="pmo-card-meta">
+      <button
+        type="button"
+        class="pmo-tag bot clickable"
+        title=${strings.openBotChat(proposal.bot)}
+        aria-label=${strings.openBotChat(proposal.bot)}
+        onClick=${onOpenBotChat}
+      >
+        <span class="pmo-tag-text">${proposal.bot}</span>
+      </button>
       <span class=${`pmo-tag ${proposal.usesGpu ? 'gpu' : 'cpu'}`}>
         ${proposal.usesGpu ? strings.gpuTag : strings.cpuTag}
       </span>
-      ${proposal.eta ? html`<span class="pmo-tag eta tabular">${proposal.eta}</span>` : null}
+      ${
+        proposal.eta
+          ? html`<span class="pmo-tag eta tabular" title=${proposal.eta}>
+              <span class="pmo-tag-text">${proposal.eta}</span>
+            </span>`
+          : null
+      }
     </div>
     ${
+      proposal.rationale
+        ? html`<p class="pmo-line pmo-rationale clamp2" title=${proposal.rationale}>
+            <span class="pmo-k">${strings.rationaleLabel}:</span> ${proposal.rationale}
+          </p>`
+        : null
+    }
+    ${
       proposal.goal
-        ? html`<p class="pmo-line clamp1" title=${proposal.goal}>
+        ? html`<p class="pmo-line clamp2" title=${proposal.goal}>
             <span class="pmo-k">${strings.goalLabel}:</span> ${proposal.goal}
           </p>`
         : null
@@ -128,6 +263,7 @@ function ProposalCard({
                   <button class="quiet compact" onClick=${onDismiss}>${strings.dismiss}</button>`
       }
       <button
+        type="button"
         class="icon-button small pmo-chat-btn"
         title=${strings.openBotChat(proposal.bot)}
         aria-label=${strings.openBotChat(proposal.bot)}
@@ -186,25 +322,42 @@ export function PmoView({
 ${`\`\`\`pmo-proposals
 {
   "version": 1,
-  "generatedAt": "2026-01-01T17:30:00Z",
-  "windowLabel": "Tonight Proposals",
+  "generatedAt": "2026-01-15T17:30:00Z",
+  "windowLabel": "Evening Briefing",
   "alerts": [],
-  "proposals": [{
-    "id": "p1", "category": "cpu", "usesGpu": false,
-    "title": "Audit test coverage", "bot": "research-bot",
-    "goal": "Find untested edge cases", "eta": "30m",
-    "deliverable": "Summary report", "prompt": "..."
-  }]
+  "inProgress": [{
+    "id": "m1", "mainline": "Data Pipeline",
+    "status": "on_track", "bot": "data-bot",
+    "summary": "Batch run 2/3 finished with clean metrics."
+  }],
+  "followUps": [{
+    "id": "f1", "kind": "next", "bot": "research-bot",
+    "source": "After #42 completed",
+    "title": "Review ablation table before release",
+    "detail": "Confirm final numbers and sign off."
+  }],
+  "proposals": []
 }
 \`\`\``}</pre>
       </div>
     </div>`
   }
 
-  const active = feed.proposals.filter((proposal) => !dismissedSet.has(proposal.id))
-  const dismissed = feed.proposals.filter((proposal) => dismissedSet.has(proposal.id))
-  const gpuProposals = active.filter((proposal) => proposal.category === 'gpu')
-  const cpuProposals = active.filter((proposal) => proposal.category === 'cpu')
+  const inProgress = feed.inProgress ?? []
+  const allFollowUps = feed.followUps ?? []
+  const activeFollowUps = allFollowUps.filter((item) => !isFollowUpDismissed(item.id, dismissedSet))
+  const dismissedFollowUps = allFollowUps.filter((item) => isFollowUpDismissed(item.id, dismissedSet))
+
+  const activeProposals = feed.proposals.filter((proposal) => !dismissedSet.has(proposal.id))
+  const dismissedProposals = feed.proposals.filter((proposal) => dismissedSet.has(proposal.id))
+  const gpuProposals = activeProposals.filter((proposal) => proposal.category === 'gpu')
+  const cpuProposals = activeProposals.filter((proposal) => proposal.category === 'cpu')
+  const showProposalSubgroups = gpuProposals.length > 0 && cpuProposals.length > 0
+
+  const totalDismissed = dismissedFollowUps.length + dismissedProposals.length
+  const hasVisibleContent =
+    feed.alerts.length > 0 || inProgress.length > 0 || activeFollowUps.length > 0 || activeProposals.length > 0
+
   const sourceLabel =
     feed.source === 'item' && feed.sourceRef
       ? strings.sourceItem(feed.sourceRef)
@@ -212,32 +365,35 @@ ${`\`\`\`pmo-proposals
         ? strings.sourceFile
         : null
 
-  const renderGroup = (title: string, items: PmoProposal[], tone: 'gpu' | 'cpu') =>
+  const renderProposalGrid = (items: PmoProposal[]) =>
+    html`<div class=${`pmo-grid${isWide ? ' wide' : ''}`}>
+      ${items.map(
+        (proposal) =>
+          html`<${ProposalCard}
+            key=${proposal.id}
+            proposal=${proposal}
+            dispatched=${dispatched[proposal.id]}
+            deliveryState=${deliveryMap.get(proposal.id)}
+            now=${now}
+            onDispatch=${() => onDispatch(proposal)}
+            onUndoDispatch=${() => onUndoDispatch(proposal.id)}
+            onSendNowDispatch=${() => onSendNowDispatch(proposal.id)}
+            onDismiss=${() => onDismiss(proposal.id)}
+            onOpenBotChat=${() => onOpenBotChat(proposal.bot)}
+          />`
+      )}
+    </div>`
+
+  const renderProposalGroup = (title: string, items: PmoProposal[], tone: 'gpu' | 'cpu') =>
     items.length
-      ? html`<section class="pmo-group">
+      ? html`<div class="pmo-group">
           <div class="pmo-group-head">
             <span class=${`pmo-group-dot ${tone}`}></span>
             <span class="pmo-group-title">${title}</span>
             <span class="muted tabular">${items.length}</span>
           </div>
-          <div class=${`pmo-grid${isWide ? ' wide' : ''}`}>
-            ${items.map(
-              (proposal) =>
-                html`<${ProposalCard}
-                  key=${proposal.id}
-                  proposal=${proposal}
-                  dispatched=${dispatched[proposal.id]}
-                  deliveryState=${deliveryMap.get(proposal.id)}
-                  now=${now}
-                  onDispatch=${() => onDispatch(proposal)}
-                  onUndoDispatch=${() => onUndoDispatch(proposal.id)}
-                  onSendNowDispatch=${() => onSendNowDispatch(proposal.id)}
-                  onDismiss=${() => onDismiss(proposal.id)}
-                  onOpenBotChat=${() => onOpenBotChat(proposal.bot)}
-                />`
-            )}
-          </div>
-        </section>`
+          ${renderProposalGrid(items)}
+        </div>`
       : null
 
   return html`<div class="pmo-wrap">
@@ -272,23 +428,90 @@ ${`\`\`\`pmo-proposals
         : null
     }
     ${
-      active.length === 0
+      inProgress.length > 0
+        ? html`<section class="pmo-section">
+            <div class="pmo-section-head">
+              <span class="pmo-section-title">${strings.inProgressHeading}</span>
+              <span class="pmo-section-count tabular">${inProgress.length}</span>
+            </div>
+            <div class=${`pmo-grid${isWide ? ' wide' : ''}`}>
+              ${inProgress.map(
+                (item) => html`<${ProgressCard} key=${item.id} item=${item} onOpenBotChat=${onOpenBotChat} />`
+              )}
+            </div>
+          </section>`
+        : null
+    }
+    ${
+      activeFollowUps.length > 0
+        ? html`<section class="pmo-section">
+            <div class="pmo-section-head">
+              <span class="pmo-section-title">${strings.followUpsHeading}</span>
+              <span class="pmo-section-count tabular">${activeFollowUps.length}</span>
+            </div>
+            <div class=${`pmo-grid${isWide ? ' wide' : ''}`}>
+              ${activeFollowUps.map(
+                (item) =>
+                  html`<${FollowUpCard}
+                    key=${item.id}
+                    item=${item}
+                    onDismiss=${() => onDismiss(followUpDismissKey(item.id))}
+                    onOpenBotChat=${onOpenBotChat}
+                  />`
+              )}
+            </div>
+          </section>`
+        : null
+    }
+    ${
+      activeProposals.length > 0
+        ? html`<section class="pmo-section">
+            <div class="pmo-section-head">
+              <span class="pmo-section-title">${strings.proposalsHeading}</span>
+              <span class="pmo-section-count tabular">${activeProposals.length}</span>
+            </div>
+            ${
+              showProposalSubgroups
+                ? html`${renderProposalGroup(strings.gpuGroup, gpuProposals, 'gpu')}
+                  ${renderProposalGroup(strings.cpuGroup, cpuProposals, 'cpu')}`
+                : renderProposalGrid(activeProposals)
+            }
+          </section>`
+        : null
+    }
+    ${
+      !hasVisibleContent
         ? html`<div class="empty pmo-empty">
             <strong>${strings.emptyAllHandled}</strong>
           </div>`
-        : html`${renderGroup(strings.gpuGroup, gpuProposals, 'gpu')}
-          ${renderGroup(strings.cpuGroup, cpuProposals, 'cpu')}`
+        : null
     }
     ${
-      dismissed.length
+      totalDismissed > 0
         ? html`<section class="pmo-dismissed">
             <button class="group-head" aria-expanded=${dismissedOpen} onClick=${() => setDismissedOpen(!dismissedOpen)}>
-              <span class="muted">${strings.dismissedCount(dismissed.length)}</span>
+              <span class="muted">${strings.dismissedCount(totalDismissed)}</span>
             </button>
             ${
               dismissedOpen
                 ? html`<ul class="pmo-dismissed-list">
-                    ${dismissed.map(
+                    ${dismissedFollowUps.map(
+                      (item) =>
+                        html`<li key=${followUpDismissKey(item.id)} class="pmo-dismissed-row">
+                          <span class="clamp1">${item.title}</span>
+                          ${item.bot ? html`<span class="muted">${item.bot}</span>` : null}
+                          <button
+                            class="link"
+                            onClick=${() =>
+                              onRestore(
+                                dismissedSet.has(followUpDismissKey(item.id)) ? followUpDismissKey(item.id) : item.id
+                              )}
+                          >
+                            ${strings.restore}
+                          </button>
+                        </li>`
+                    )}
+                    ${dismissedProposals.map(
                       (proposal) =>
                         html`<li key=${proposal.id} class="pmo-dismissed-row">
                           <span class="clamp1">${proposal.title}</span>
@@ -305,7 +528,7 @@ ${`\`\`\`pmo-proposals
   </div>`
 }
 
-/** Slim collapsible PMO bar displayed above wide `.pmoboard` Kanban views when proposals are active. */
+/** Slim collapsible PMO briefing bar displayed above wide `.pmoboard` Kanban views. */
 export function PmoWideBar({
   payload,
   deliveryMap,
@@ -330,10 +553,12 @@ export function PmoWideBar({
   if (!feed) return null
   const dismissedSet = new Set(payload?.dismissed ?? [])
   const dispatched = payload?.dispatched ?? {}
+  const inProgress = feed.inProgress ?? []
+  const activeFollowUps = (feed.followUps ?? []).filter((item) => !isFollowUpDismissed(item.id, dismissedSet))
   const pendingProposals = feed.proposals.filter(
     (proposal) => !dismissedSet.has(proposal.id) && !dispatched[proposal.id]
   )
-  if (!pendingProposals.length && !feed.alerts.length) return null
+  if (!pendingProposals.length && !activeFollowUps.length && !inProgress.length && !feed.alerts.length) return null
   const strings = t().panel.pmo
   const now = payload?.loadedAt ?? Date.now()
 
@@ -342,7 +567,12 @@ export function PmoWideBar({
       <button class="pmo-wide-toggle" aria-expanded=${expanded} onClick=${() => setExpanded(!expanded)}>
         <span class="pmo-group-dot cpu"></span>
         <span class="pmo-wide-title">
-          ${strings.wideBarLabel(pendingProposals.length, feed.windowLabel ?? strings.defaultTitle)}
+          ${strings.wideBarBriefing(
+            pendingProposals.length,
+            activeFollowUps.length,
+            inProgress.length,
+            feed.windowLabel ?? strings.defaultTitle
+          )}
         </span>
         ${feed.alerts.length ? html`<span class="sbadge needs tabular">${feed.alerts.length}!</span>` : null}
         <span class="micro-caret">${expanded ? '▴' : '▾'}</span>
@@ -365,23 +595,69 @@ export function PmoWideBar({
                   </div>`
                 : null
             }
-            <div class="pmo-grid wide">
-              ${pendingProposals.map(
-                (proposal) =>
-                  html`<${ProposalCard}
-                    key=${proposal.id}
-                    proposal=${proposal}
-                    dispatched=${dispatched[proposal.id]}
-                    deliveryState=${deliveryMap.get(proposal.id)}
-                    now=${now}
-                    onDispatch=${() => onDispatch(proposal)}
-                    onUndoDispatch=${() => onUndoDispatch(proposal.id)}
-                    onSendNowDispatch=${() => onSendNowDispatch(proposal.id)}
-                    onDismiss=${() => onDismiss(proposal.id)}
-                    onOpenBotChat=${() => onOpenBotChat(proposal.bot)}
-                  />`
-              )}
-            </div>
+            ${
+              inProgress.length > 0
+                ? html`<div class="pmo-section">
+                    <div class="pmo-section-head">
+                      <span class="pmo-section-title">${strings.inProgressHeading}</span>
+                      <span class="pmo-section-count tabular">${inProgress.length}</span>
+                    </div>
+                    <div class="pmo-grid wide">
+                      ${inProgress.map(
+                        (item) => html`<${ProgressCard} key=${item.id} item=${item} onOpenBotChat=${onOpenBotChat} />`
+                      )}
+                    </div>
+                  </div>`
+                : null
+            }
+            ${
+              activeFollowUps.length > 0
+                ? html`<div class="pmo-section">
+                    <div class="pmo-section-head">
+                      <span class="pmo-section-title">${strings.followUpsHeading}</span>
+                      <span class="pmo-section-count tabular">${activeFollowUps.length}</span>
+                    </div>
+                    <div class="pmo-grid wide">
+                      ${activeFollowUps.map(
+                        (item) =>
+                          html`<${FollowUpCard}
+                            key=${item.id}
+                            item=${item}
+                            onDismiss=${() => onDismiss(followUpDismissKey(item.id))}
+                            onOpenBotChat=${onOpenBotChat}
+                          />`
+                      )}
+                    </div>
+                  </div>`
+                : null
+            }
+            ${
+              pendingProposals.length > 0
+                ? html`<div class="pmo-section">
+                    <div class="pmo-section-head">
+                      <span class="pmo-section-title">${strings.proposalsHeading}</span>
+                      <span class="pmo-section-count tabular">${pendingProposals.length}</span>
+                    </div>
+                    <div class="pmo-grid wide">
+                      ${pendingProposals.map(
+                        (proposal) =>
+                          html`<${ProposalCard}
+                            key=${proposal.id}
+                            proposal=${proposal}
+                            dispatched=${dispatched[proposal.id]}
+                            deliveryState=${deliveryMap.get(proposal.id)}
+                            now=${now}
+                            onDispatch=${() => onDispatch(proposal)}
+                            onUndoDispatch=${() => onUndoDispatch(proposal.id)}
+                            onSendNowDispatch=${() => onSendNowDispatch(proposal.id)}
+                            onDismiss=${() => onDismiss(proposal.id)}
+                            onOpenBotChat=${() => onOpenBotChat(proposal.bot)}
+                          />`
+                      )}
+                    </div>
+                  </div>`
+                : null
+            }
           </div>`
         : null
     }

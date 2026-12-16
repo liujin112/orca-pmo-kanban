@@ -1161,3 +1161,87 @@ test('PMO proposals RPCs: non-blocking discovery, dispatch with paired env auto-
   assert.deepEqual(await storage.get(PMO_DISMISSED_KEY), [])
   assert.ok(proposalPushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_PROPOSALS_BYTES))
 })
+
+test('PMO 3-part briefing RPC: parses inProgress/followUps with empty proposals and persists followup:<id> dismissals', async () => {
+  const { createBoardController, PMO_DISMISSED_KEY } = await import('./worker')
+  const { followUpDismissKey } = await import('./proposals')
+  const { MAX_PROPOSALS_BYTES } = await import('./payload')
+
+  const storage = memoryStorage()
+  const briefingJson = JSON.stringify({
+    version: 1,
+    generatedAt: '2026-12-16T19:00:00Z',
+    windowLabel: 'Evening Briefing',
+    summary: 'All mainlines healthy; one follow-up pending.',
+    alerts: [],
+    inProgress: [
+      {
+        id: 'm1',
+        mainline: 'Data Pipeline',
+        status: 'on_track',
+        summary: 'Stage 2 validation finished with expected throughput.',
+        bot: 'data-bot'
+      }
+    ],
+    followUps: [
+      {
+        id: 'f1',
+        kind: 'next',
+        title: 'Publish release checklist',
+        detail: 'Confirm version tag and update docs once CI turns green.',
+        bot: 'infra-bot',
+        source: 'After #74 completed'
+      }
+    ],
+    proposals: []
+  })
+
+  const runner = async (args: string[]) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return envelope({ bots: [{ id: 'b1', name: 'infra-bot' }] })
+    }
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+      if (args.includes('--status')) return envelope({ items: [] })
+      return envelope({
+        items: [{ number: 88, status: 'in_progress', title: '[PMO] Evening Briefing', createdAt: NOW, updatedAt: NOW }]
+      })
+    }
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+      return envelope({
+        item: { description: `\`\`\`pmo-proposals\n${briefingJson}\n\`\`\`` },
+        events: []
+      })
+    }
+    if (args[0] === 'worktree') return envelope({ worktrees: [] })
+    return envelope({})
+  }
+
+  const controller = createBoardController({
+    runner,
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage,
+    onBoardChanged: () => undefined,
+    onDoneChanged: () => undefined,
+    onHealthChanged: () => undefined,
+    now: () => NOW
+  })
+
+  await controller.getBoardForPanel()
+  const payload = await controller.getProposalsForPanel(true)
+  assert.equal(payload.feed?.proposals.length, 0)
+  assert.equal(payload.feed?.inProgress?.length, 1)
+  assert.equal(payload.feed?.followUps?.length, 1)
+  assert.equal(payload.feed?.inProgress?.[0]?.mainline, 'Data Pipeline')
+  assert.equal(payload.feed?.followUps?.[0]?.source, 'After #74 completed')
+  assert.ok(Buffer.byteLength(JSON.stringify(payload), 'utf8') <= MAX_PROPOSALS_BYTES)
+
+  const key = followUpDismissKey('f1')
+  const dismissed = await controller.dismissProposal(key)
+  assert.deepEqual(dismissed.dismissed, [key])
+  assert.deepEqual(await storage.get(PMO_DISMISSED_KEY), [key])
+
+  const restored = await controller.restoreProposal(key)
+  assert.deepEqual(restored.dismissed, [])
+  assert.deepEqual(await storage.get(PMO_DISMISSED_KEY), [])
+})

@@ -24,6 +24,7 @@ import type {
   WorkspaceHealth
 } from '../protocol'
 import { plainText } from '../detail'
+import { countActivePmoItems } from '../proposals'
 import { createUndoQueue, itemKey, UNDO_MS, type DeliveryState, type QueueEntry } from './answer-queue'
 import { HealthStrip } from './health-strip'
 import { parseInline, parseMarkdown, type Inline } from './markdown'
@@ -2108,13 +2109,7 @@ export function App({
   const strings = t().panel
   const isRefreshing = loading || Boolean(openBoard?.refreshing)
 
-  const activeProposalsCount = useMemo(() => {
-    const feed = proposalsState?.feed
-    if (!feed) return 0
-    const dismissed = new Set(proposalsState?.dismissed ?? [])
-    const dispatched = proposalsState?.dispatched ?? {}
-    return feed.proposals.filter((p) => !dismissed.has(p.id) && !dispatched[p.id]).length
-  }, [proposalsState])
+  const activeProposalsCount = useMemo(() => countActivePmoItems(proposalsState), [proposalsState])
 
   const needsYouTotal = board
     ? board.items.filter((item) => item.status === 'needs_you' && !isSnoozed(item, board.loadedAt)).length
