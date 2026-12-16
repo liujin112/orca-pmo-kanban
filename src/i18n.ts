@@ -116,7 +116,7 @@ const en = {
           : `Question: ${answer.question}\nAnswer: ${answer.reply}`
       ),
       '',
-      `Carry on accordingly, then reply in this chat or update item ${number} with orca bot item comment or set.`
+      `Only you can write the item, so it still shows Needs you: first record this answer and move it on with orca bot item set ${number} --status in-progress --comment '<the answer>', then carry on.`
     ].join('\n'),
   answerSubject: (number: number) => `Your answer to item ${number}`,
   pickAnAnswer: 'Pick or write an answer',
@@ -454,7 +454,7 @@ const zh: Strings = {
           : `问题：${answer.question}\n回复：${answer.reply}`
       ),
       '',
-      `请据此继续推进，并在当前会话中回复或使用 orca bot item comment / set 更新事项 ${number}。`
+      `事项只有你能改，所以它现在仍显示「需要你」：请先用 orca bot item set ${number} --status in-progress --comment '<回复内容>' 记下这条回复并把事项转为进行中，再据此继续推进。`
     ].join('\n'),
   answerSubject: (number) => `事项 ${number} 的回复`,
   pickAnAnswer: '请选择或输入回复内容',
@@ -785,7 +785,7 @@ const fr: Strings = {
           : `Question : ${answer.question}\nRéponse : ${answer.reply}`
       ),
       '',
-      `Continue en conséquence, puis réponds dans ce chat ou mets la carte ${number} à jour avec orca bot item comment ou set.`
+      `Toi seul peux modifier la carte, elle affiche donc encore « Needs you » : consigne d'abord cette réponse et fais-la avancer avec orca bot item set ${number} --status in-progress --comment '<la réponse>', puis continue.`
     ].join('\n'),
   answerSubject: (number) => `Ta réponse à la carte ${number}`,
   pickAnAnswer: 'Choisis ou écris une réponse',
@@ -996,7 +996,7 @@ const ko: Strings = {
           : `질문: ${answer.question}\n답변: ${answer.reply}`
       ),
       '',
-      `답변에 따라 진행한 뒤 이 채팅에 회신하거나 orca bot item comment 또는 set 명령으로 ${number}번 항목을 업데이트하세요.`
+      `항목은 봇만 바꿀 수 있어서 아직 '나에게 필요'로 보입니다: 먼저 orca bot item set ${number} --status in-progress --comment '<답변>'으로 이 답변을 기록하고 진행 중으로 옮긴 뒤 진행하세요.`
     ].join('\n'),
   answerSubject: (number) => `항목 ${number}에 대한 답변`,
   pickAnAnswer: '답변을 선택하거나 입력하세요.',

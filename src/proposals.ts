@@ -1,5 +1,5 @@
 // Universal PMO Proposals Protocol (v1): pure schema validation, fenced-block extraction from
-// `[PMO]` bot items (comments newest-first, then description), dual-source discovery (optional
+// `[PMO]` bot items (newest valid comment vs description, newer `generatedAt` wins), dual-source discovery (optional
 // local file + zero-config native Orca item auto-discovery), and `[PMO]` feed-carrier filtering.
 // Browser- and worker-safe (no direct Node built-in imports).
 import type {
@@ -284,8 +284,9 @@ export type RawItemShowForPmo = {
 
 /**
  * Extracts and validates the latest fenced ```` ```pmo-proposals ```` JSON block from an
- * `orca bot item show --json` payload: checks comments newest-first, then falls back to item
- * description.
+ * `orca bot item show --json` payload: the newest comment holding a valid block, or the item
+ * description's block when its `generatedAt` is newer (a publisher may keep the live briefing
+ * in the description while older comments remain).
  */
 export function extractPmoFeedFromItemShow(
   raw: RawItemShowForPmo,
@@ -296,24 +297,29 @@ export function extractPmoFeedFromItemShow(
     .sort((a, b) => (typeof b.at === 'number' ? b.at : 0) - (typeof a.at === 'number' ? a.at : 0))
 
   let lastError: string | null = null
-
-  for (const comment of comments) {
-    const block = extractPmoProposalsBlock(comment.data!.text as string)
-    if (!block) continue
+  const parseBlock = (markdown: string): PmoFeed | null => {
+    const block = extractPmoProposalsBlock(markdown)
+    if (!block) return null
     const parsed = parsePmoFeed(block, { source: 'item', sourceRef })
-    if (parsed.ok) return { feed: parsed.feed, error: null }
+    if (parsed.ok) return parsed.feed
     lastError ??= parsed.error
+    return null
   }
 
-  const description = typeof raw.item?.description === 'string' ? raw.item.description : ''
-  const descBlock = extractPmoProposalsBlock(description)
-  if (descBlock) {
-    const parsed = parsePmoFeed(descBlock, { source: 'item', sourceRef })
-    if (parsed.ok) return { feed: parsed.feed, error: null }
-    lastError ??= parsed.error
+  let fromComment: PmoFeed | null = null
+  for (const comment of comments) {
+    fromComment = parseBlock(comment.data!.text as string)
+    if (fromComment) break
   }
+  const fromDescription = parseBlock(typeof raw.item?.description === 'string' ? raw.item.description : '')
 
-  return { feed: null, error: lastError }
+  const feed =
+    fromComment && fromDescription
+      ? generatedAtMs(fromDescription) > generatedAtMs(fromComment)
+        ? fromDescription
+        : fromComment
+      : (fromComment ?? fromDescription)
+  return feed ? { feed, error: null } : { feed: null, error: lastError }
 }
 
 /** Expands a leading `~` or `~/` path segment using the provided home directory. */

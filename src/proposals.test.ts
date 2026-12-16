@@ -139,6 +139,33 @@ test('extractPmoProposalsBlock and extractPmoFeedFromItemShow prefer newest comm
   assert.match(broken.error ?? '', /Invalid PMO proposals JSON/)
 })
 
+test('extractPmoFeedFromItemShow: a description with a newer generatedAt beats older comments; a newest plain note falls back to the newest fenced comment', () => {
+  const fence = (feed: object) => `\`\`\`pmo-proposals\n${JSON.stringify(feed)}\n\`\`\``
+  const day1 = { ...VALID_FEED_OBJ, generatedAt: '2026-12-15T17:30:00+08:00', windowLabel: 'Day 1' }
+  const day2 = { ...VALID_FEED_OBJ, generatedAt: '2026-12-16T17:30:00+08:00', windowLabel: 'Day 2' }
+  const day3 = { ...VALID_FEED_OBJ, generatedAt: '2026-12-17T17:30:00+08:00', windowLabel: 'Day 3' }
+  const events = [
+    { kind: 'commented', at: 1000, data: { text: `Briefing\n${fence(day1)}` } },
+    { kind: 'commented', at: 2000, data: { text: `Briefing\n${fence(day2)}` } },
+    { kind: 'commented', at: 3000, data: { text: 'A human note, no fence' } },
+    { kind: 'commented', at: 4000, data: { text: '```pmo-proposals\n{"version":2}\n```' } }
+  ]
+
+  // publisher moved the live briefing into the description: it wins over yesterday's comment
+  const live = extractPmoFeedFromItemShow({ item: { description: fence(day3) }, events }, 'pmo#1')
+  assert.equal(live.feed?.windowLabel, 'Day 3')
+  assert.equal(live.error, null)
+
+  // a stale description never hides a newer comment
+  const stale = extractPmoFeedFromItemShow({ item: { description: fence(day1) }, events }, 'pmo#1')
+  assert.equal(stale.feed?.windowLabel, 'Day 2')
+
+  // newest comment is a plain note and the next one is invalid: the newest valid fence still wins
+  const noDesc = extractPmoFeedFromItemShow({ item: { description: '' }, events }, 'pmo#1')
+  assert.equal(noDesc.feed?.windowLabel, 'Day 2')
+  assert.equal(noDesc.error, null)
+})
+
 test('[PMO] feed carriers are hidden from regular Inbox/Lanes views unless status is needs_you', () => {
   const carrierActive = item({ number: 10, bot: 'infra-bot', status: 'in_progress', title: '[PMO] Evening Schedule' })
   const carrierWaiting = item({ number: 11, bot: 'infra-bot', status: 'waiting', title: '[pmo] Weekend Queue' })

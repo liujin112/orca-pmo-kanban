@@ -469,10 +469,38 @@ export function resolveBotTarget(
   return { bot: canonical, environment: env }
 }
 
+/** `bot item show` returns 50 events a page, oldest first. shortcut: past 20 pages (1000 events) the newest are cut; jump ahead by cursor if items ever get that long. */
+export const MAX_EVENT_PAGES = 20
+
+/**
+ * One item with all of its activity: the first page holds the oldest 50 events, so the newest
+ * comments (the latest context, the latest `pmo-proposals` block) need `--after <nextCursor>`.
+ */
+export async function showItemRaw<T extends { events?: unknown[] }>(
+  runner: Runner,
+  number: number,
+  environment: Environment,
+  timeoutMs: number
+): Promise<T> {
+  const show = (after?: string) =>
+    cli<T & { nextCursor?: unknown }>(
+      runner,
+      onServer(['bot', 'item', 'show', String(number), ...(after ? ['--after', after] : [])], environment),
+      timeoutMs
+    )
+  const first = await show()
+  const events = [...(first.events ?? [])]
+  let cursor = first.nextCursor
+  for (let page = 1; typeof cursor === 'string' && cursor && page < MAX_EVENT_PAGES; page++) {
+    const next = await show(cursor)
+    events.push(...(next.events ?? []))
+    cursor = next.nextCursor
+  }
+  return { ...first, events }
+}
+
 export async function showItem(runner: Runner, number: number, environment: Environment = null): Promise<ItemDetail> {
-  const detail = toItemDetail(
-    await cli(runner, onServer(['bot', 'item', 'show', String(number)], environment), SHOW_TIMEOUT_MS)
-  )
+  const detail = toItemDetail(await showItemRaw(runner, number, environment, SHOW_TIMEOUT_MS))
   return enforceDetailBudget(detail, MAX_RPC_BYTES)
 }
 
@@ -959,6 +987,9 @@ export type BoardControllerDeps = {
   homeDir?: string
 }
 
+type DispatchInput = { id: string; bot: string; title: string; prompt: string; environment?: string | null }
+type DispatchResult = { dispatched: boolean; reason?: string; dispatchedAt?: number }
+
 function isValidCachedBoard(value: unknown): value is Board {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const candidate = value as Record<string, unknown>
@@ -1301,9 +1332,10 @@ export function createBoardController(deps: BoardControllerDeps) {
           readFileText,
           openItems: board?.items ?? [],
           showItemRaw: (candidate) =>
-            cli<RawItemShowForPmo>(
+            showItemRaw<RawItemShowForPmo>(
               runner,
-              onServer(['bot', 'item', 'show', String(candidate.number)], environmentOf(board, { bot: candidate.bot })),
+              candidate.number,
+              environmentOf(board, { bot: candidate.bot }),
               PROPOSALS_TIMEOUT_MS
             )
         })
@@ -1354,6 +1386,38 @@ export function createBoardController(deps: BoardControllerDeps) {
 
     proposalsInFlight = runTask
     return runTask
+  }
+
+  const dispatching = new Map<string, Promise<DispatchResult>>()
+
+  async function sendProposalOnce(input: DispatchInput): Promise<DispatchResult> {
+    const earlier = (await readDispatched())[input.id]
+    if (earlier) return { dispatched: true, dispatchedAt: earlier.at }
+    const board = latestRead ?? latest ?? cachedSnapshot ?? (await refreshPhaseA().catch(() => null))
+    const target = resolveBotTarget(board, input.bot, input.environment)
+    const result = await dispatchProposal(runner, {
+      id: input.id,
+      bot: target.bot,
+      title: input.title,
+      prompt: input.prompt,
+      environment: target.environment
+    })
+    if (!result.dispatched) {
+      onLog(`proposal.dispatch failed (${input.id}): ${result.reason ?? 'unknown error'}`)
+      return result
+    }
+    const dispatchedAt = nowFn()
+    const current = await readDispatched()
+    const next: Record<string, PmoDispatchedRecord> = {
+      ...current,
+      [input.id]: { at: dispatchedAt, bot: target.bot, title: input.title }
+    }
+    await deps.storage.set(PMO_DISPATCHED_KEY, next)
+    if (latestProposals) {
+      latestProposals = enforceProposalsBudget({ ...latestProposals, dispatched: next }, MAX_PROPOSALS_BYTES)
+      postProposals(latestProposals, true)
+    }
+    return { dispatched: true, dispatchedAt }
   }
 
   function triggerPhaseB(options: { force?: boolean } = {}): void {
@@ -1497,40 +1561,18 @@ export function createBoardController(deps: BoardControllerDeps) {
       return refreshProposals({ force })
     },
 
-    /** Dispatches a PMO proposal via `orca orchestration send --type handoff` and persists its receipt. */
-    async dispatchProposalById(input: {
-      id: string
-      bot: string
-      title: string
-      prompt: string
-      environment?: string | null
-    }): Promise<{ dispatched: boolean; reason?: string; dispatchedAt?: number }> {
+    /**
+     * Dispatches a PMO proposal via `orca orchestration send --type handoff` and persists its receipt.
+     * The sidebar and the wide board keep separate undo queues, so an id is sent at most once: a
+     * concurrent call joins the one in flight, a later one gets the stored receipt.
+     */
+    dispatchProposalById(input: DispatchInput): Promise<DispatchResult> {
       markPanelActive()
-      const board = latestRead ?? latest ?? cachedSnapshot ?? (await refreshPhaseA().catch(() => null))
-      const target = resolveBotTarget(board, input.bot, input.environment)
-      const result = await dispatchProposal(runner, {
-        id: input.id,
-        bot: target.bot,
-        title: input.title,
-        prompt: input.prompt,
-        environment: target.environment
-      })
-      if (!result.dispatched) {
-        onLog(`proposal.dispatch failed (${input.id}): ${result.reason ?? 'unknown error'}`)
-        return result
-      }
-      const dispatchedAt = nowFn()
-      const current = await readDispatched()
-      const next: Record<string, PmoDispatchedRecord> = {
-        ...current,
-        [input.id]: { at: dispatchedAt, bot: target.bot, title: input.title }
-      }
-      await deps.storage.set(PMO_DISPATCHED_KEY, next)
-      if (latestProposals) {
-        latestProposals = enforceProposalsBudget({ ...latestProposals, dispatched: next }, MAX_PROPOSALS_BYTES)
-        postProposals(latestProposals, true)
-      }
-      return { dispatched: true, dispatchedAt }
+      const running = dispatching.get(input.id)
+      if (running) return running
+      const task = sendProposalOnce(input).finally(() => dispatching.delete(input.id))
+      dispatching.set(input.id, task)
+      return task
     },
 
     /** Dismisses a PMO proposal id and persists it in `pmo:dismissed`. */

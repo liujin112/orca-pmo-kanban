@@ -25,6 +25,7 @@ Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a
 - **Reliable Inline Needs-you Replies & Triage**:
   - Expand any card for single- or multi-question decisions, suggested replies (recommended first and starred), `Other…` custom reply input, **4-second Undo** + **Send now**, **Snooze**, linked GitHub PR CI status, Markdown details, activity history, and **Open chat**.
   - Sends waking `--type handoff` mail (`orca orchestration send --to bot:<bot> --type handoff --item <n>`) for both local and paired-server bots, surfacing any real CLI error inline with one-click retry and **Open chat** fallback.
+  - Orca lets only the bot write its items, so the reply asks the bot to record your answer and move the item out of Needs you (`orca bot item set <n> --status in-progress --comment …`). Until it does, the card shows as waiting on the bot here, while Orca's own Items view still lists it under Needs you.
   - Full keyboard support (`J`/`K`, `1`–`9`, `Enter`, `←`/`→`, `R`, `C`, `?`).
 - **User-Configurable Workstream Swimlanes**:
   - Starts cleanly with zero hardcoded lanes — automatically groups by Orca's native **Bot Groups** (plus individual ungrouped bots).
@@ -48,7 +49,7 @@ Once enabled, open **PMO Kanban** in the right sidebar (or click the **PMO** cou
 
 ### Option 1: Zero-Config Cross-Host `[PMO]` Bot Item (Recommended)
 
-Have any local or paired-server bot maintain an open item whose title starts with `[PMO]` (for example, `[PMO] Tonight Proposals`) and post the latest fenced ` ```pmo-proposals ` JSON block in a comment (newest comment wins) or in the item description:
+Have any local or paired-server bot maintain an open item whose title starts with `[PMO]` (for example, `[PMO] Tonight Proposals`) and post the latest fenced ` ```pmo-proposals ` JSON block in a comment or in the item description. The newest valid comment is read across every page of the item's activity, and the description wins when its `generatedAt` is newer, so a publisher can keep the live briefing in the description instead of growing the comment list:
 
 ````markdown
 ```pmo-proposals
@@ -116,7 +117,7 @@ Have any local or paired-server bot maintain an open item whose title starts wit
 
 - `inProgress`, `followUps`, and `proposals[].rationale` are all optional (backward-compatible with existing v1 feeds), and `proposals` may be `[]` when no background tasks need dispatching.
 - `environment` on each proposal is optional — when omitted, PMO Kanban automatically resolves the target bot's local or paired-server environment from discovered bots (`orca bot list`).
-- Clicking **Dispatch / 派发** starts a 4-second undo countdown (with **Undo** and **Send now**) and dispatches via `orca orchestration send --to bot:<bot> --type handoff --subject '<title>' --body '<prompt>'` (passing `--environment <env>` / `--on <env>` for paired servers).
+- Clicking **Dispatch / 派发** starts a 4-second undo countdown (with **Undo** and **Send now**) and dispatches via `orca orchestration send --to bot:<bot> --type handoff --subject '<title>' --body '<prompt>'` (passing `--environment <env>` / `--on <env>` for paired servers). A proposal id is sent at most once, even when the sidebar and the wide board both dispatch it.
 
 ### Option 2: Local JSON File (`pmoFeedPath`)
 

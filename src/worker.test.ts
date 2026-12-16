@@ -281,7 +281,7 @@ test('on an English machine the bot gets its answer in English, and the status b
         '',
         'Question: Rotate them?\nAnswer: Yes',
         '',
-        'Carry on accordingly, then reply in this chat or update item 62 with orca bot item comment or set.'
+        "Only you can write the item, so it still shows Needs you: first record this answer and move it on with orca bot item set 62 --status in-progress --comment '<the answer>', then carry on."
       ].join('\n')
     )
     assert.match(
@@ -332,7 +332,7 @@ test('on a Korean machine the bot gets its answer in Korean, and the status bar 
         '',
         '질문: 교체할까요?\n답변: 네',
         '',
-        '답변에 따라 진행한 뒤 이 채팅에 회신하거나 orca bot item comment 또는 set 명령으로 62번 항목을 업데이트하세요.'
+        "항목은 봇만 바꿀 수 있어서 아직 '나에게 필요'로 보입니다: 먼저 orca bot item set 62 --status in-progress --comment '<답변>'으로 이 답변을 기록하고 진행 중으로 옮긴 뒤 진행하세요."
       ].join('\n')
     )
     const waitingBoard = withAnswers(
@@ -519,7 +519,7 @@ test('Simplified Chinese (zh) worker messages, status bar tooltip, and notificat
         '',
         '问题：现在发布吗？\n回复：立即发布',
         '',
-        '请据此继续推进，并在当前会话中回复或使用 orca bot item comment / set 更新事项 18。'
+        "事项只有你能改，所以它现在仍显示「需要你」：请先用 orca bot item set 18 --status in-progress --comment '<回复内容>' 记下这条回复并把事项转为进行中，再据此继续推进。"
       ].join('\n')
     )
     const waitingBoard = withAnswers(
@@ -1244,4 +1244,139 @@ test('PMO 3-part briefing RPC: parses inProgress/followUps with empty proposals 
   const restored = await controller.restoreProposal(key)
   assert.deepEqual(restored.dismissed, [])
   assert.deepEqual(await storage.get(PMO_DISMISSED_KEY), [])
+})
+
+test('item show follows nextCursor with --after, so the detail and the [PMO] feed read the newest events', async () => {
+  const { createBoardController, MAX_EVENT_PAGES, showItem, showItemRaw } = await import('./worker')
+  const fence = (label: string, at: string) =>
+    `\`\`\`pmo-proposals\n${JSON.stringify({ version: 1, generatedAt: at, windowLabel: label, proposals: [] })}\n\`\`\``
+  const calls: string[][] = []
+  // three pages, oldest first, as `orca bot item show` returns them (50 a page in Orca)
+  const pages: Record<string, { events: unknown[]; nextCursor: string | null }> = {
+    first: {
+      events: [
+        {
+          kind: 'commented',
+          at: 1,
+          actor: { kind: 'bot' },
+          data: { text: `old\n${fence('Old', '2026-12-01T00:00:00Z')}` }
+        }
+      ],
+      nextCursor: 'e50'
+    },
+    e50: {
+      events: [{ kind: 'commented', at: 2, actor: { kind: 'bot' }, data: { text: 'middle' } }],
+      nextCursor: 'e99'
+    },
+    e99: {
+      events: [
+        {
+          kind: 'commented',
+          at: 3,
+          actor: { kind: 'bot' },
+          data: { text: `newest\n${fence('New', '2026-12-16T00:00:00Z')}` }
+        }
+      ],
+      nextCursor: null
+    }
+  }
+  const runner = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'bot' && args[1] === 'list')
+      return envelope({ bots: [{ id: 'b1', name: 'hub', server: { on: 'box' } }] })
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+      if (args.includes('--status')) return envelope({ items: [] })
+      return envelope({
+        items: [{ number: 7, status: 'planned', title: '[PMO] board', createdAt: NOW, updatedAt: NOW }]
+      })
+    }
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+      const after = args.includes('--after') ? args[args.indexOf('--after') + 1]! : 'first'
+      return envelope({ item: { description: '' }, ...pages[after] })
+    }
+    if (args[0] === 'worktree') return envelope({ worktrees: [] })
+    return envelope({})
+  }
+
+  const raw = await showItemRaw<{ events?: { at?: unknown }[] }>(runner, 7, 'box', 1000)
+  assert.deepEqual(
+    raw.events?.map((event) => event.at),
+    [1, 2, 3]
+  )
+  assert.deepEqual(calls[1], ['bot', 'item', 'show', '7', '--after', 'e50', '--environment', 'box', '--json'])
+
+  // the detail's latest comment is the newest one, not the last of the first page
+  const detail = await showItem(runner, 7, 'box')
+  assert.match(detail.explanation ?? '', /^newest/)
+
+  // the [PMO] feed on the last page wins over the stale one on the first page
+  const controller = createBoardController({
+    runner,
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage: memoryStorage(),
+    onBoardChanged: () => undefined,
+    onDoneChanged: () => undefined,
+    onHealthChanged: () => undefined,
+    now: () => NOW
+  })
+  await controller.getBoardForPanel()
+  const proposals = await controller.getProposalsForPanel(true)
+  assert.equal(proposals.feed?.windowLabel, 'New')
+
+  // a runaway cursor stops after MAX_EVENT_PAGES pages
+  let looped = 0
+  await showItemRaw(
+    async () => {
+      looped++
+      return envelope({ events: [], nextCursor: 'again' })
+    },
+    7,
+    null,
+    1000
+  )
+  assert.equal(looped, MAX_EVENT_PAGES)
+})
+
+test('a proposal goes out once, even when the sidebar and the wide board both dispatch it', async () => {
+  const { createBoardController, PMO_DISPATCHED_KEY } = await import('./worker')
+  const sendGate = deferred<string>()
+  let sends = 0
+  const runner = async (args: string[]) => {
+    if (args[0] === 'bot' && args[1] === 'list') return envelope({ bots: [{ id: 'b1', name: 'gpu-bot' }] })
+    if (args[0] === 'bot' && args[1] === 'item') return envelope({ items: [] })
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      sends++
+      return sendGate.promise
+    }
+    return envelope({})
+  }
+  const storage = memoryStorage()
+  let now = NOW
+  const controller = createBoardController({
+    runner,
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage,
+    onBoardChanged: () => undefined,
+    onDoneChanged: () => undefined,
+    onHealthChanged: () => undefined,
+    now: () => now
+  })
+  await controller.getBoardForPanel()
+  const input = { id: 'p-1', bot: 'gpu-bot', title: 'Run eval', prompt: 'Run the eval.' }
+
+  const fromSidebar = controller.dispatchProposalById(input)
+  const fromWideBoard = controller.dispatchProposalById(input)
+  sendGate.resolve(envelope({ sent: true }))
+  const [a, b] = await Promise.all([fromSidebar, fromWideBoard])
+  assert.equal(sends, 1)
+  assert.deepEqual(a, { dispatched: true, dispatchedAt: NOW })
+  assert.deepEqual(b, a)
+
+  // a later click gets the stored receipt instead of a second handoff
+  now = NOW + 60_000
+  assert.deepEqual(await controller.dispatchProposalById(input), { dispatched: true, dispatchedAt: NOW })
+  assert.equal(sends, 1)
+  assert.equal(((await storage.get(PMO_DISPATCHED_KEY)) as Record<string, { at: number }>)['p-1']?.at, NOW)
 })
