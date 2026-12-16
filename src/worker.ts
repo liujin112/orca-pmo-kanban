@@ -1,6 +1,7 @@
-// The plugin's worker: reads every bot's open items (and optional recent Done window + worktree
-// health) through the `orca` CLI, keeps reading them while Orca runs to count what waits on you
-// in the status bar and notify new arrivals, and relays owner replies cleanly back to bots.
+// The plugin's worker: reads every bot's open items fast in Phase A (never blocked by Done or
+// Worktree health), enriches recent Done items and workspace health asynchronously in Phase B with
+// TTL caching and strict UTF-8 byte budgets (<= 512 KiB RPC / <= 240 KiB push), persists a compact
+// cache for instant first paint, and relays owner replies cleanly back to bots.
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   compareDoneItems,
@@ -14,7 +15,16 @@ import {
 import { toItemDetail } from './detail.ts'
 import { emptyHealth, parseWorktreeHealth, type RawWorktreePs } from './health.ts'
 import { resolveLanguage, setLanguage, t } from './i18n.ts'
-import type { Board, BotGroup, BotItem, ItemDetail, WorkspaceHealth } from './protocol.ts'
+import {
+  enforceBoardBudget,
+  enforceDetailBudget,
+  enforceDoneBudget,
+  enforceHealthBudget,
+  MAX_POST_BYTES,
+  MAX_RPC_BYTES,
+  toCachedBoardSnapshot
+} from './payload.ts'
+import type { Board, BotGroup, BotItem, DonePayload, HealthPayload, ItemDetail, WorkspaceHealth } from './protocol.ts'
 import { botAvatars } from './server/avatars.ts'
 import { run } from './server/exec.ts'
 import { storedGroups, type StoredGroup } from './server/groups.ts'
@@ -23,23 +33,56 @@ import { orcaCommand } from './server/orca-cli.ts'
 /** Pages of 100, the CLI's maximum; a bot past this many open items is cut short. */
 const PAGE = 100
 const MAX_PAGES = 5
-/** Single bounded page for Done items so polling stays lightweight and fast. */
-const DONE_LIMIT = 50
-const PARALLEL = 3
+/** Single bounded page for Done items (`--status done --limit 30`) so enrichment stays lightweight. */
+export const DONE_LIMIT = 30
+/** Parallel worker pool sizes: open items run fast in one wave; background Done stays bounded. */
+const OPEN_PARALLEL = 8
+const DONE_PARALLEL = 6
 const DAY_MS = 86_400_000
 
-export type Runner = (args: string[]) => Promise<string>
+export const BOT_LIST_TIMEOUT_MS = 10_000
+export const OPEN_TIMEOUT_MS = 12_000
+export const DONE_TIMEOUT_MS = 10_000
+export const HEALTH_TIMEOUT_MS = 8_000
+const SHOW_TIMEOUT_MS = 12_000
+const ACTION_TIMEOUT_MS = 15_000
+
+export type RunnerOptions = { timeoutMs?: number }
+export type Runner = (args: string[], options?: RunnerOptions) => Promise<string>
 
 // where the CLI is does not change while Orca runs: looked up once, on the first call
 let orcaPath: string | undefined
-const orcaCli: Runner = (args) => run((orcaPath ??= orcaCommand()), args)
+const orcaCli: Runner = (args, options) => run((orcaPath ??= orcaCommand()), args, undefined, options?.timeoutMs)
 
 type Envelope<T> = { ok?: boolean; result?: T; error?: { message?: string } }
 
-async function cli<T>(runner: Runner, args: string[]): Promise<T> {
-  const parsed = JSON.parse(await runner([...args, '--json'])) as Envelope<T>
+async function cli<T>(runner: Runner, args: string[], timeoutMs?: number): Promise<T> {
+  const raw =
+    timeoutMs !== undefined ? await runner([...args, '--json'], { timeoutMs }) : await runner([...args, '--json'])
+  const parsed = JSON.parse(raw) as Envelope<T>
   if (parsed.ok === false || parsed.result === undefined) throw new Error(parsed.error?.message ?? 'no result')
   return parsed.result
+}
+
+/** Runs `fn` across `items` with bounded concurrency, preserving original index order. */
+async function runPool<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (!items.length) return []
+  const results = new Array<R>(items.length)
+  let cursor = 0
+  const workers = Math.min(Math.max(1, concurrency), items.length)
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (cursor < items.length) {
+        const index = cursor++
+        results[index] = await fn(items[index]!, index)
+      }
+    })
+  )
+  return results
 }
 
 /**
@@ -52,7 +95,7 @@ export type Environment = string | null
 export const onServer = (args: string[], environment: Environment): string[] =>
   environment ? [...args, '--environment', environment] : args
 
-type BotRef = { id: string; name: string; environment: Environment }
+export type BotRef = { id: string; name: string; environment: Environment }
 
 /**
  * Every bot `orca bot list` names, with its id and the server it lives on: groups name their
@@ -60,10 +103,11 @@ type BotRef = { id: string; name: string; environment: Environment }
  * server's bots, each with `server: { name, on }`.
  */
 async function botRefs(runner: Runner): Promise<BotRef[]> {
-  const { bots } = await cli<{ bots?: { id?: unknown; name?: unknown; server?: { on?: unknown } | null }[] }>(runner, [
-    'bot',
-    'list'
-  ])
+  const { bots } = await cli<{ bots?: { id?: unknown; name?: unknown; server?: { on?: unknown } | null }[] }>(
+    runner,
+    ['bot', 'list'],
+    BOT_LIST_TIMEOUT_MS
+  )
   return (bots ?? []).flatMap((bot) =>
     typeof bot.name === 'string'
       ? [
@@ -114,7 +158,11 @@ async function openItems(
   for (let page = 0; page < MAX_PAGES; page++) {
     const args = ['bot', 'item', 'list', '--bot', bot, '--limit', String(PAGE)]
     if (cursor) args.push('--cursor', cursor)
-    const result = await cli<{ items?: unknown[]; nextCursor?: unknown }>(runner, onServer(args, environment))
+    const result = await cli<{ items?: unknown[]; nextCursor?: unknown }>(
+      runner,
+      onServer(args, environment),
+      OPEN_TIMEOUT_MS
+    )
     for (const raw of result.items ?? []) {
       const item = toBotItem(bot, raw as RawItem, now)
       if (item) items.push(item)
@@ -126,9 +174,9 @@ async function openItems(
 }
 
 /**
- * Fetches at most ONE bounded page (`--limit 50`) of recently completed items for a bot, keeping
- * only items closed/updated inside the configured Done window. Never throws so a Done fetch glitch
- * never breaks open items.
+ * Fetches at most ONE bounded page (`--status done --limit 30`) of recently completed items for a
+ * bot, keeping only items closed/updated inside the configured Done window. Never throws so a Done
+ * fetch glitch never breaks open items.
  */
 export async function recentDoneItems(
   runner: Runner,
@@ -139,7 +187,7 @@ export async function recentDoneItems(
 ): Promise<BotItem[]> {
   try {
     const args = ['bot', 'item', 'list', '--bot', bot, '--status', 'done', '--limit', String(DONE_LIMIT)]
-    const result = await cli<{ items?: unknown[] }>(runner, onServer(args, environment))
+    const result = await cli<{ items?: unknown[] }>(runner, onServer(args, environment), DONE_TIMEOUT_MS)
     const done: BotItem[] = []
     for (const raw of result.items ?? []) {
       const item = toDoneBotItem(bot, raw as RawItem, cutoffMs, now)
@@ -153,20 +201,22 @@ export async function recentDoneItems(
 
 /**
  * Collects lightweight active-worker and idle-worktree health from `orca worktree ps --since 24h --json`
- * (and any paired server environments not already covered by `hostScope`). Failures never throw.
+ * (and any paired server environments not already covered by `hostScope`) using a short bounded
+ * timeout. Failures never throw.
  */
 export async function loadWorkspaceHealth(
-  runner: Runner,
+  runner: Runner = orcaCli,
   environments: readonly string[] = [],
   needsYouCount = 0,
-  now = Date.now()
+  now = Date.now(),
+  timeoutMs = HEALTH_TIMEOUT_MS
 ): Promise<WorkspaceHealth> {
   const payloads: { environment: Environment; result: RawWorktreePs }[] = []
   let primaryError: string | null = null
   const coveredHosts = new Set<string>()
 
   try {
-    const local = await cli<RawWorktreePs>(runner, ['worktree', 'ps', '--since', '24h', '--limit', '100'])
+    const local = await cli<RawWorktreePs>(runner, ['worktree', 'ps', '--since', '24h', '--limit', '100'], timeoutMs)
     payloads.push({ environment: null, result: local })
     if (Array.isArray(local.hostScope?.hostIds)) {
       for (const host of local.hostScope.hostIds) {
@@ -184,7 +234,8 @@ export async function loadWorkspaceHealth(
         try {
           const result = await cli<RawWorktreePs>(
             runner,
-            onServer(['worktree', 'ps', '--since', '24h', '--limit', '50'], env)
+            onServer(['worktree', 'ps', '--since', '24h', '--limit', '50'], env),
+            timeoutMs
           )
           return { environment: env as Environment, result }
         } catch {
@@ -201,18 +252,23 @@ export async function loadWorkspaceHealth(
   return parseWorktreeHealth(payloads, needsYouCount, now, null)
 }
 
-export type LoadBoardOptions = {
-  doneWindowDays?: number
-  includeHealth?: boolean
-  now?: number
+export type OpenBoardResult = {
+  board: Board
+  bots: BotRef[]
+  storedGroups: StoredGroup[]
+  shownGroups: BotGroup[]
 }
 
-export async function loadBoard(
+/**
+ * Phase A critical path: fetches ONLY open items (high parallelism across bots), bot groups, and
+ * size-bounded avatars in parallel — never waiting for Done history or Worktree health.
+ */
+export async function loadOpenBoard(
   runner: Runner = orcaCli,
   avatars: (names: string[]) => Promise<Board['avatars']> = botAvatars,
   groups: () => Promise<StoredGroup[]> = storedGroups,
-  options: LoadBoardOptions = {}
-): Promise<Board> {
+  options: { doneWindowDays?: number; now?: number } = {}
+): Promise<OpenBoardResult> {
   const now = options.now ?? Date.now()
   const doneWindowDays = normalizeDoneWindowDays(options.doneWindowDays, 0)
   const bots = await botRefs(runner)
@@ -221,58 +277,131 @@ export async function loadBoard(
   const servers: Record<string, string> = {}
   for (const bot of bots) if (bot.environment) servers[bot.name] = bot.environment
 
-  const items: BotItem[] = []
-  const doneItems: BotItem[] = []
-  const failures: Board['failures'] = []
-  const cutoffMs = doneWindowDays > 0 ? now - doneWindowDays * DAY_MS : 0
-
-  for (let at = 0; at < bots.length; at += PARALLEL) {
-    await Promise.all(
-      bots.slice(at, at + PARALLEL).map(async ({ name: bot, environment }) => {
-        try {
-          const found = await openItems(runner, bot, environment, now)
-          items.push(...found.items)
-          if (found.cut) failures.push({ bot, reason: t().cutAt(PAGE * MAX_PAGES) })
-          if (doneWindowDays > 0) {
-            const recent = await recentDoneItems(runner, bot, cutoffMs, environment, now)
-            doneItems.push(...recent)
-          }
-        } catch (error) {
-          failures.push({ bot, reason: error instanceof Error ? error.message : String(error) })
+  const [perBot, stored, resolvedAvatars] = await Promise.all([
+    runPool(bots, OPEN_PARALLEL, async ({ name: bot, environment }) => {
+      try {
+        const found = await openItems(runner, bot, environment, now)
+        const failure = found.cut ? { bot, reason: t().cutAt(PAGE * MAX_PAGES) } : null
+        return { items: found.items, failure }
+      } catch (error) {
+        return {
+          items: [] as BotItem[],
+          failure: { bot, reason: error instanceof Error ? error.message : String(error) }
         }
-      })
-    )
-  }
-
-  doneItems.sort(compareDoneItems)
-
-  const stored = await groups().catch(() => [])
-  const shown = boardGroups(stored, byId)
-  const openWithGroups = withGroups(items, stored, shown)
-  const doneWithGroups = withGroups(doneItems, stored, shown)
-  const needsCount = openWithGroups.filter((item) => item.status === 'needs_you' && !isSnoozed(item, now)).length
-
-  const [resolvedAvatars, health] = await Promise.all([
-    avatars(names).catch(() => ({})),
-    options.includeHealth
-      ? loadWorkspaceHealth(runner, Object.values(servers), needsCount, now)
-      : Promise.resolve(undefined)
+      }
+    }),
+    groups().catch(() => [] as StoredGroup[]),
+    avatars(names).catch(() => ({}) as Board['avatars'])
   ])
 
-  const board: Board = {
-    items: openWithGroups,
-    doneItems: doneWithGroups,
-    doneWindowDays,
-    failures,
-    loadedAt: now,
-    allBots: names,
-    groups: shown,
-    avatars: resolvedAvatars,
-    snoozedHere: [],
-    servers
+  const items: BotItem[] = []
+  const failures: Board['failures'] = []
+  for (const entry of perBot) {
+    items.push(...entry.items)
+    if (entry.failure) failures.push(entry.failure)
   }
-  if (health) board.health = health
-  return board
+
+  const shown = boardGroups(stored, byId)
+  const openWithGroups = withGroups(items, stored, shown)
+
+  const board = enforceBoardBudget(
+    {
+      items: openWithGroups,
+      doneWindowDays,
+      failures,
+      loadedAt: now,
+      allBots: names,
+      groups: shown,
+      avatars: resolvedAvatars,
+      snoozedHere: [],
+      servers
+    },
+    MAX_RPC_BYTES
+  )
+
+  return { board, bots, storedGroups: stored, shownGroups: shown }
+}
+
+/**
+ * Phase B Done enrichment: fetches at most one bounded page (`--status done --limit 30`) per bot
+ * across discovered bots, filters to `doneWindowDays`, sorts newest closed first, and enforces
+ * the strict RPC byte budget.
+ */
+export async function loadDoneItems(
+  runner: Runner = orcaCli,
+  bots: readonly BotRef[] = [],
+  doneWindowDays = DEFAULT_DONE_WINDOW_DAYS,
+  stored: readonly StoredGroup[] = [],
+  shown: readonly BotGroup[] = [],
+  now = Date.now()
+): Promise<DonePayload> {
+  const days = normalizeDoneWindowDays(doneWindowDays, 0)
+  if (days <= 0 || !bots.length) {
+    return { doneItems: [], doneWindowDays: days, loadedAt: now, loading: false }
+  }
+  const cutoffMs = now - days * DAY_MS
+  const perBot = await runPool(bots, DONE_PARALLEL, ({ name: bot, environment }) =>
+    recentDoneItems(runner, bot, cutoffMs, environment, now)
+  )
+  const merged = perBot.flat()
+  merged.sort(compareDoneItems)
+  const doneWithGroups = withGroups(merged, stored, shown)
+  return enforceDoneBudget(
+    {
+      doneItems: doneWithGroups,
+      doneWindowDays: days,
+      loadedAt: now,
+      loading: false
+    },
+    MAX_RPC_BYTES
+  )
+}
+
+export type LoadBoardOptions = {
+  doneWindowDays?: number
+  includeHealth?: boolean
+  now?: number
+}
+
+/**
+ * Convenience all-in-one loader (used by tests and standalone callers): runs Phase A open items
+ * first, then fetches optional Done items and Worktree health in parallel, and enforces the hard
+ * 512 KiB RPC payload budget.
+ */
+export async function loadBoard(
+  runner: Runner = orcaCli,
+  avatars: (names: string[]) => Promise<Board['avatars']> = botAvatars,
+  groups: () => Promise<StoredGroup[]> = storedGroups,
+  options: LoadBoardOptions = {}
+): Promise<Board> {
+  const now = options.now ?? Date.now()
+  const doneWindowDays = normalizeDoneWindowDays(options.doneWindowDays, 0)
+  const {
+    board,
+    bots,
+    storedGroups: stored,
+    shownGroups: shown
+  } = await loadOpenBoard(runner, avatars, groups, {
+    doneWindowDays,
+    now
+  })
+  const needsCount = board.items.filter((item) => item.status === 'needs_you' && !isSnoozed(item, now)).length
+  const envs = Object.values(board.servers ?? {})
+
+  const [donePayload, health] = await Promise.all([
+    doneWindowDays > 0
+      ? loadDoneItems(runner, bots, doneWindowDays, stored, shown, now)
+      : Promise.resolve<DonePayload>({ doneItems: [], doneWindowDays: 0, loadedAt: now }),
+    options.includeHealth ? loadWorkspaceHealth(runner, envs, needsCount, now) : Promise.resolve(undefined)
+  ])
+
+  const merged: Board = {
+    ...board,
+    doneItems: donePayload.doneItems,
+    doneWindowDays
+  }
+  if (health) merged.health = health
+  return enforceBoardBudget(merged, MAX_RPC_BYTES)
 }
 
 /**
@@ -281,10 +410,11 @@ export async function loadBoard(
  */
 export function environmentOf(
   board: Board | null,
-  key: { bot?: string | null; number?: number; chatId?: string }
+  key: { bot?: string | null; number?: number; chatId?: string },
+  extraDoneItems: readonly BotItem[] = []
 ): Environment {
   const servers = board?.servers ?? {}
-  const allItems = [...(board?.items ?? []), ...(board?.doneItems ?? [])]
+  const allItems = [...(board?.items ?? []), ...(board?.doneItems ?? []), ...extraDoneItems]
   const bot =
     key.bot ??
     allItems.find((item) =>
@@ -294,7 +424,10 @@ export function environmentOf(
 }
 
 export async function showItem(runner: Runner, number: number, environment: Environment = null): Promise<ItemDetail> {
-  return toItemDetail(await cli(runner, onServer(['bot', 'item', 'show', String(number)], environment)))
+  const detail = toItemDetail(
+    await cli(runner, onServer(['bot', 'item', 'show', String(number)], environment), SHOW_TIMEOUT_MS)
+  )
+  return enforceDetailBudget(detail, MAX_RPC_BYTES)
 }
 
 /** One question of the item and the reply the person chose or wrote for it. */
@@ -326,7 +459,7 @@ export async function answerItem(
   if (!given.length) return { sent: false, reason: t().pickAnAnswer }
   const { item } = await cli<{
     item?: { status?: unknown; title?: unknown; owner?: { name?: unknown }; question?: { eventId?: unknown } | null }
-  }>(runner, onServer(['bot', 'item', 'show', String(number)], environment))
+  }>(runner, onServer(['bot', 'item', 'show', String(number)], environment), SHOW_TIMEOUT_MS)
   const bot = item?.owner?.name
   if (item?.status !== 'needs_you' || typeof bot !== 'string') return { sent: false, reason: t().noLongerNeedsYou }
   const question = typeof item.question?.eventId === 'string' ? item.question.eventId : ''
@@ -352,7 +485,8 @@ export async function answerItem(
         answerBody(number, title, given)
       ],
       environment
-    )
+    ),
+    ACTION_TIMEOUT_MS
   )
   return { sent: true, question }
 }
@@ -400,7 +534,8 @@ export async function openChat(
     return { opened: true }
   const { agents } = await cli<{ agents?: { orcaSessionId?: unknown; worktreeId?: unknown }[] }>(
     runner,
-    onServer(['agent', 'list'], environment)
+    onServer(['agent', 'list'], environment),
+    ACTION_TIMEOUT_MS
   )
   const workspaceId = agents?.find((agent) => agent.orcaSessionId === chatId)?.worktreeId
   if (typeof workspaceId !== 'string') return { opened: false, reason: t().chatGone }
@@ -504,183 +639,612 @@ export function notificationOf(items: readonly BotItem[]): { title: string; body
   return { title: t().notifyMany(items.length), body: bots.join(', ') }
 }
 
-/** What a read changed, without the time it was made: a panel hears of a change, not of every read. */
-const fingerprint = (board: Board) =>
+/** Lean open-board fingerprint (without loadedAt) so panels only receive real changes. */
+const boardFingerprint = (board: Board) =>
   JSON.stringify([
     board.items,
-    board.doneItems ?? [],
     board.doneWindowDays ?? 0,
     board.failures,
     board.snoozedHere,
     board.groups,
     board.allBots ?? [],
-    board.health
-      ? {
-          activeWorkers: board.health.activeWorkers,
-          idleWorktrees: board.health.idleWorktrees,
-          needsYouCount: board.health.needsYouCount,
-          workers: board.health.workers,
-          idleList: board.health.idleList,
-          error: board.health.error
-        }
-      : null
+    board.servers ?? {}
   ])
+
+const doneFingerprint = (payload: DonePayload) =>
+  JSON.stringify([payload.doneItems, payload.doneWindowDays, Boolean(payload.truncated), Boolean(payload.loading)])
+
+const healthFingerprint = (payload: HealthPayload) =>
+  JSON.stringify([
+    payload.health.activeWorkers,
+    payload.health.idleWorktrees,
+    payload.health.needsYouCount,
+    payload.health.workers,
+    payload.health.idleList,
+    payload.health.error,
+    Boolean(payload.loading)
+  ])
+
+function isValidCachedBoard(value: unknown): value is Board {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const candidate = value as Record<string, unknown>
+  return (
+    Array.isArray(candidate.items) &&
+    typeof candidate.loadedAt === 'number' &&
+    Array.isArray(candidate.groups) &&
+    Array.isArray(candidate.failures)
+  )
+}
 
 /** Shows this plugin's panel: no host method does, so the CLI opens it by the key Orca gave the plugin. */
 async function openPanel(runner: Runner): Promise<void> {
-  const { plugins } = await cli<{ plugins?: { pluginKey?: unknown }[] }>(runner, ['plugin', 'list'])
+  const { plugins } = await cli<{ plugins?: { pluginKey?: unknown }[] }>(runner, ['plugin', 'list'], ACTION_TIMEOUT_MS)
   const key = plugins?.map((plugin) => plugin.pluginKey).find((k) => typeof k === 'string' && k.endsWith('.pmo-kanban'))
   if (typeof key === 'string') await runner(['plugin', 'open', key, '--panel', 'pmo-kanban', '--json'])
 }
 
-const POLL_MS = 45_000
+export const POLL_MS = 45_000
+export const IDLE_POLL_MS = 120_000
+export const PANEL_ACTIVE_MS = 4 * 60_000
 /** An agent's status moves in bursts: one read once the burst settles. */
-const SETTLE_MS = 3_000
-const FRESH_MS = 15_000
-const SNOOZES_KEY = 'pmo:snoozes'
-const ANSWERS_KEY = 'pmo:answers'
+export const SETTLE_MS = 3_000
+export const FRESH_MS = 15_000
+export const DONE_TTL_MS = 90_000
+export const HEALTH_TTL_MS = 45_000
+export const SNOOZES_KEY = 'pmo:snoozes'
+export const ANSWERS_KEY = 'pmo:answers'
+export const BOARD_CACHE_KEY = 'pmo:boardCache:v1'
 const STATUS_ITEM = 'pmo-needs-you'
 
-export default function activate(orca: OrcaWorkerApi): void {
+export type StorageLike = {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+}
+
+export type BoardControllerDeps = {
+  runner?: Runner
+  avatars?: (names: string[]) => Promise<Board['avatars']>
+  groups?: () => Promise<StoredGroup[]>
+  storage: StorageLike
+  onBoardChanged: (board: Board) => void
+  onDoneChanged: (payload: DonePayload) => void
+  onHealthChanged: (payload: HealthPayload) => void
+  onStatusBar?: (line: { text: string; tone: 'neutral' | 'warning'; tooltip: string }) => Promise<void> | void
+  onNotify?: (note: { title: string; body: string }) => Promise<void> | void
+  onLog?: (message: string) => void
+  now?: () => number
+  freshMs?: number
+  doneTtlMs?: number
+  healthTtlMs?: number
+  idlePollMs?: number
+  panelActiveMs?: number
+  initialDoneWindowDays?: number
+}
+
+/**
+ * Progressive two-phase board coordinator:
+ * - Instant cached first paint from worker memory or persisted `orca.storage` snapshot
+ * - Phase A fetches ONLY open items (+ groups + bounded avatars) and publishes immediately
+ * - Phase B enriches Done (90s TTL) and Worktree Health (45s TTL) asynchronously without blocking
+ * - In-flight coalescing & stale-generation cancellation prevent redundant CLI storms
+ * - Every RPC response (<= 512 KiB) and panel push (<= 240 KiB) passes a hard UTF-8 byte check
+ */
+export function createBoardController(deps: BoardControllerDeps) {
+  const runner = deps.runner ?? orcaCli
+  const avatarsFn = deps.avatars ?? botAvatars
+  const groupsFn = deps.groups ?? storedGroups
+  const nowFn = deps.now ?? Date.now
+  const freshMs = deps.freshMs ?? FRESH_MS
+  const doneTtlMs = deps.doneTtlMs ?? DONE_TTL_MS
+  const healthTtlMs = deps.healthTtlMs ?? HEALTH_TTL_MS
+  const idlePollMs = deps.idlePollMs ?? IDLE_POLL_MS
+  const panelActiveMs = deps.panelActiveMs ?? PANEL_ACTIVE_MS
+  const onStatusBar = deps.onStatusBar ?? (() => undefined)
+  const onNotify = deps.onNotify ?? (() => undefined)
+  const onLog = deps.onLog ?? (() => undefined)
+
   let latest: Board | null = null
   let latestRead: Board | null = null
-  let shown = ''
-  let known: Map<number, string> | null = null
-  let inFlight: Promise<Board> | null = null
-  let groups: StoredGroup[] = []
-  let doneWindowDays = DEFAULT_DONE_WINDOW_DAYS
+  let cachedSnapshot: Board | null = null
+  let latestBots: BotRef[] = []
+  let latestStoredGroups: StoredGroup[] = []
+  let latestShownGroups: BotGroup[] = []
+  let latestDone: DonePayload | null = null
+  let latestHealth: HealthPayload | null = null
 
-  async function answered(): Promise<Answered> {
-    const stored = await orca.storage.get(ANSWERS_KEY).catch(() => null)
-    return stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Answered) : {}
+  let shownBoardPrint = ''
+  let shownDonePrint = ''
+  let shownHealthPrint = ''
+  let panelWaitingForFresh = false
+  let known: Map<number, string> | null = null
+
+  let phaseAInFlight: Promise<Board> | null = null
+  let doneInFlight: Promise<DonePayload> | null = null
+  let doneInFlightForced = false
+  let healthInFlight: Promise<HealthPayload> | null = null
+  let healthInFlightForced = false
+  let doneGen = 0
+  let healthGen = 0
+
+  let doneWindowDays = normalizeDoneWindowDays(deps.initialDoneWindowDays, DEFAULT_DONE_WINDOW_DAYS)
+  let lastPanelActivityAt = 0
+  let hydratePromise: Promise<void> | null = null
+
+  const markPanelActive = () => {
+    lastPanelActivityAt = nowFn()
   }
 
-  async function snoozes(): Promise<Snoozes> {
-    const stored = await orca.storage.get(SNOOZES_KEY).catch(() => null)
+  const hasActivePanel = () => lastPanelActivityAt > 0 && nowFn() - lastPanelActivityAt < panelActiveMs
+
+  async function readSnoozes(): Promise<Snoozes> {
+    const stored = await deps.storage.get(SNOOZES_KEY).catch(() => null)
     return stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Snoozes) : {}
   }
 
-  /** Applies snoozes & pending answers, syncs health counts, updates status bar, notifies, and broadcasts. */
-  async function publish(raw: Board): Promise<Board> {
-    const now = Date.now()
-    latestRead = raw
-    const applied = withAnswers(withSnoozes(raw, await snoozes(), now), await answered())
-    const waiting = waitingOnYou(applied, now)
-    const board: Board = applied.health
-      ? { ...applied, health: { ...applied.health, needsYouCount: waiting.length } }
-      : applied
-    latest = board
-    const unread = board.failures.map((failure) => failure.bot)
-    await orca.host
-      .call('statusBar.update', { id: STATUS_ITEM, ...attentionLine(waiting, unread) })
+  async function readAnswered(): Promise<Answered> {
+    const stored = await deps.storage.get(ANSWERS_KEY).catch(() => null)
+    return stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Answered) : {}
+  }
+
+  function hydrateCache(): Promise<void> {
+    hydratePromise ??= deps.storage
+      .get(BOARD_CACHE_KEY)
+      .then(async (raw) => {
+        if (!isValidCachedBoard(raw)) return
+        const now = nowFn()
+        const applied = withAnswers(withSnoozes(raw, await readSnoozes(), now), await readAnswered())
+        cachedSnapshot = enforceBoardBudget({ ...applied, doneWindowDays }, MAX_RPC_BYTES)
+      })
       .catch(() => undefined)
+    return hydratePromise
+  }
+
+  function postBoard(board: Board, forceBroadcast = false): void {
+    const pushPayload = enforceBoardBudget(
+      { ...board, fromCache: Boolean(board.fromCache), refreshing: Boolean(board.refreshing) },
+      MAX_POST_BYTES
+    )
+    const print = boardFingerprint(pushPayload)
+    if (forceBroadcast || print !== shownBoardPrint) {
+      shownBoardPrint = print
+      deps.onBoardChanged(pushPayload)
+    }
+  }
+
+  function postDone(payload: DonePayload, forceBroadcast = false): void {
+    const pushPayload = enforceDoneBudget(payload, MAX_POST_BYTES)
+    const print = doneFingerprint(pushPayload)
+    if (forceBroadcast || print !== shownDonePrint) {
+      shownDonePrint = print
+      deps.onDoneChanged(pushPayload)
+    }
+  }
+
+  function postHealth(payload: HealthPayload, forceBroadcast = false): void {
+    const pushPayload = enforceHealthBudget(payload, MAX_POST_BYTES)
+    const print = healthFingerprint(pushPayload)
+    if (forceBroadcast || print !== shownHealthPrint) {
+      shownHealthPrint = print
+      deps.onHealthChanged(pushPayload)
+    }
+  }
+
+  async function publishOpen(raw: Board): Promise<Board> {
+    const now = nowFn()
+    latestRead = raw
+    const applied = withAnswers(withSnoozes(raw, await readSnoozes(), now), await readAnswered())
+    const board = enforceBoardBudget({ ...applied, fromCache: false, refreshing: false }, MAX_RPC_BYTES)
+    latest = board
+    cachedSnapshot = board
+
+    const waiting = waitingOnYou(board, now)
+    const unread = board.failures.map((failure) => failure.bot)
+    await Promise.resolve(onStatusBar(attentionLine(waiting, unread))).catch(() => undefined)
+
     const note = notificationOf(arrivals(known, waiting))
     known = nextKnown(known, waiting, unread)
-    if (note) await orca.host.call('notifications.show', note).catch(() => undefined)
-    const print = fingerprint(board)
-    if (print !== shown) {
-      shown = print
-      orca.panels.post('board.changed', board)
+    if (note) await Promise.resolve(onNotify(note)).catch(() => undefined)
+
+    // Keep cached health's needsYouCount in sync with fresh open items without re-running worktree ps
+    if (latestHealth && latestHealth.health.needsYouCount !== waiting.length) {
+      latestHealth = enforceHealthBudget(
+        {
+          ...latestHealth,
+          health: { ...latestHealth.health, needsYouCount: waiting.length }
+        },
+        MAX_RPC_BYTES
+      )
+      postHealth(latestHealth)
     }
+
+    const mustEmit = panelWaitingForFresh
+    panelWaitingForFresh = false
+    postBoard(board, mustEmit)
+    void deps.storage.set(BOARD_CACHE_KEY, toCachedBoardSnapshot(raw)).catch(() => undefined)
     return board
   }
 
-  function read(): Promise<Board> {
-    inFlight ??= loadBoard(
-      orcaCli,
-      botAvatars,
-      () =>
-        storedGroups().then(
-          (found) => (groups = found),
-          () => groups
-        ),
-      { doneWindowDays, includeHealth: true }
-    )
-      .then(publish)
-      .finally(() => {
-        inFlight = null
-      })
-    return inFlight
-  }
-
-  const where = async (key: Parameters<typeof environmentOf>[1]) =>
-    environmentOf(latestRead ?? (await read().catch(() => null)), key)
-
-  const log = (error: unknown) => {
+  function reportFailure(error: unknown): void {
     const reason = error instanceof Error ? error.message : String(error)
-    orca.log(`read failed: ${reason}`)
-    void orca.host.call('statusBar.update', { id: STATUS_ITEM, ...failedLine(reason) }).catch(() => undefined)
+    onLog(`read failed: ${reason}`)
+    void Promise.resolve(onStatusBar(failedLine(reason))).catch(() => undefined)
+    if (panelWaitingForFresh) {
+      panelWaitingForFresh = false
+      const fallback = latest ?? cachedSnapshot
+      if (fallback) postBoard({ ...fallback, fromCache: true, refreshing: false }, true)
+    }
   }
+
+  function refreshDone(options: { force?: boolean } = {}): Promise<DonePayload> {
+    const force = Boolean(options.force)
+    const now = nowFn()
+    if (doneWindowDays <= 0) {
+      const empty: DonePayload = { doneItems: [], doneWindowDays: 0, loadedAt: now, loading: false }
+      latestDone = empty
+      postDone(empty)
+      return Promise.resolve(empty)
+    }
+
+    if (!force && latestDone && latestDone.doneWindowDays === doneWindowDays && now - latestDone.loadedAt < doneTtlMs) {
+      return Promise.resolve(enforceDoneBudget({ ...latestDone, loading: false }, MAX_RPC_BYTES))
+    }
+
+    if (doneInFlight && (!force || doneInFlightForced)) return doneInFlight
+
+    const gen = ++doneGen
+    const targetDays = doneWindowDays
+    doneInFlightForced = force
+    const runTask = (async (): Promise<DonePayload> => {
+      if (!latestBots.length && phaseAInFlight) {
+        await phaseAInFlight.catch(() => null)
+      }
+      const bots = latestBots.length ? latestBots : await botRefs(runner).catch(() => [] as BotRef[])
+      const payload = await loadDoneItems(runner, bots, targetDays, latestStoredGroups, latestShownGroups, nowFn())
+      if (gen === doneGen && targetDays === doneWindowDays) {
+        latestDone = payload
+        postDone(payload, true)
+      }
+      return latestDone ?? payload
+    })()
+      .catch(() => {
+        const fallback: DonePayload = latestDone ?? {
+          doneItems: [],
+          doneWindowDays: targetDays,
+          loadedAt: nowFn(),
+          loading: false
+        }
+        if (gen === doneGen) postDone({ ...fallback, loading: false }, true)
+        return fallback
+      })
+      .finally(() => {
+        if (gen === doneGen) {
+          doneInFlight = null
+          doneInFlightForced = false
+        }
+      })
+
+    doneInFlight = runTask
+    return runTask
+  }
+
+  function refreshHealth(options: { force?: boolean } = {}): Promise<HealthPayload> {
+    const force = Boolean(options.force)
+    const now = nowFn()
+    const currentNeedsCount = latest ? waitingOnYou(latest, now).length : 0
+
+    if (!force && latestHealth && now - latestHealth.health.loadedAt < healthTtlMs) {
+      const synced = enforceHealthBudget(
+        {
+          health: { ...latestHealth.health, needsYouCount: currentNeedsCount },
+          loading: false
+        },
+        MAX_RPC_BYTES
+      )
+      latestHealth = synced
+      return Promise.resolve(synced)
+    }
+
+    if (healthInFlight && (!force || healthInFlightForced)) return healthInFlight
+
+    const gen = ++healthGen
+    healthInFlightForced = force
+    const runTask = (async (): Promise<HealthPayload> => {
+      if (!latestBots.length && phaseAInFlight) {
+        await phaseAInFlight.catch(() => null)
+      }
+      const envs = [...new Set(latestBots.map((bot) => bot.environment).filter((env): env is string => Boolean(env)))]
+      const needsCount = latest ? waitingOnYou(latest, nowFn()).length : 0
+      const health = await loadWorkspaceHealth(runner, envs, needsCount, nowFn(), HEALTH_TIMEOUT_MS)
+      const payload = enforceHealthBudget({ health, loading: false }, MAX_RPC_BYTES)
+      if (gen === healthGen) {
+        latestHealth = payload
+        postHealth(payload, true)
+      }
+      return latestHealth ?? payload
+    })()
+      .catch((error) => {
+        const reason = error instanceof Error ? error.message : String(error)
+        const fallback = enforceHealthBudget(
+          { health: emptyHealth(currentNeedsCount, nowFn(), reason), loading: false },
+          MAX_RPC_BYTES
+        )
+        if (gen === healthGen) {
+          latestHealth = fallback
+          postHealth(fallback, true)
+        }
+        return fallback
+      })
+      .finally(() => {
+        if (gen === healthGen) {
+          healthInFlight = null
+          healthInFlightForced = false
+        }
+      })
+
+    healthInFlight = runTask
+    return runTask
+  }
+
+  function triggerPhaseB(options: { force?: boolean } = {}): void {
+    if (doneWindowDays > 0) void refreshDone(options)
+    void refreshHealth(options)
+  }
+
+  function refreshPhaseA(options: { triggerPhaseB?: boolean; forcePhaseB?: boolean } = {}): Promise<Board> {
+    const shouldEnrich = Boolean(options.triggerPhaseB)
+    const forcePhaseB = Boolean(options.forcePhaseB)
+
+    if (!phaseAInFlight) {
+      phaseAInFlight = loadOpenBoard(
+        runner,
+        avatarsFn,
+        () =>
+          groupsFn().then(
+            (found) => (latestStoredGroups = found),
+            () => latestStoredGroups
+          ),
+        { doneWindowDays, now: nowFn() }
+      )
+        .then(async (result) => {
+          latestBots = result.bots
+          latestStoredGroups = result.storedGroups
+          latestShownGroups = result.shownGroups
+          const published = await publishOpen(result.board)
+          return published
+        })
+        .finally(() => {
+          phaseAInFlight = null
+        })
+    }
+
+    const active = phaseAInFlight
+    if (shouldEnrich) {
+      void active.then(
+        () => triggerPhaseB({ force: forcePhaseB }),
+        () => undefined
+      )
+    }
+    return active
+  }
+
+  return {
+    hydrateCache,
+
+    setDoneWindowDays(nextDays: number): void {
+      const normalized = normalizeDoneWindowDays(nextDays, DEFAULT_DONE_WINDOW_DAYS)
+      if (normalized === doneWindowDays) return
+      doneWindowDays = normalized
+      doneGen++
+      doneInFlight = null
+      doneInFlightForced = false
+      latestDone = null
+      if (doneWindowDays === 0) {
+        const empty: DonePayload = { doneItems: [], doneWindowDays: 0, loadedAt: nowFn(), loading: false }
+        latestDone = empty
+        postDone(empty, true)
+      }
+    },
+
+    getDoneWindowDays(): number {
+      return doneWindowDays
+    },
+
+    getLatestRead(): Board | null {
+      return latestRead
+    },
+
+    getLatestDone(): DonePayload | null {
+      return latestDone
+    },
+
+    getStoredGroups(): StoredGroup[] {
+      return latestStoredGroups
+    },
+
+    getKnown(): Map<number, string> | null {
+      return known
+    },
+
+    readSnoozes,
+    readAnswered,
+
+    /** Panel open / initial load: instant cached paint when available, otherwise Phase A only. */
+    async getBoardForPanel(): Promise<Board> {
+      markPanelActive()
+      await hydrateCache()
+      const now = nowFn()
+
+      if (latest && now - latest.loadedAt < freshMs) {
+        triggerPhaseB({ force: false })
+        return enforceBoardBudget({ ...latest, fromCache: false, refreshing: Boolean(phaseAInFlight) }, MAX_RPC_BYTES)
+      }
+
+      const cached = latest ?? cachedSnapshot
+      if (cached) {
+        panelWaitingForFresh = true
+        void refreshPhaseA({ triggerPhaseB: true }).catch(reportFailure)
+        return enforceBoardBudget({ ...cached, doneWindowDays, fromCache: true, refreshing: true }, MAX_RPC_BYTES)
+      }
+
+      const fresh = await refreshPhaseA({ triggerPhaseB: true })
+      return enforceBoardBudget({ ...fresh, fromCache: false, refreshing: false }, MAX_RPC_BYTES)
+    },
+
+    /** Explicit refresh: forces fresh Phase A open items immediately, then refreshes Phase B asynchronously. */
+    async refreshForPanel(): Promise<Board> {
+      markPanelActive()
+      const fresh = await refreshPhaseA({ triggerPhaseB: true, forcePhaseB: true })
+      return enforceBoardBudget({ ...fresh, fromCache: false, refreshing: false }, MAX_RPC_BYTES)
+    },
+
+    /** Separate lightweight Done RPC (coalesces onto Phase B or returns cached TTL payload). */
+    async getDoneForPanel(force = false): Promise<DonePayload> {
+      markPanelActive()
+      return refreshDone({ force })
+    },
+
+    /** Separate lightweight Health RPC (coalesces onto Phase B or returns cached TTL payload). */
+    async getHealthForPanel(force = false): Promise<HealthPayload> {
+      markPanelActive()
+      return refreshHealth({ force })
+    },
+
+    /** Background poll / event / startup refresh: coalesced and gentle when no panel is active. */
+    refreshBackground(reason: 'startup' | 'poll' | 'event' | 'settings' | 'answer'): Promise<Board | null> {
+      const activePanel = hasActivePanel()
+      if (reason === 'poll' && !activePanel && latest && nowFn() - latest.loadedAt < idlePollMs) {
+        return Promise.resolve(latest)
+      }
+      const triggerPhaseBFlag = activePanel
+      const forcePhaseB = reason === 'settings' && activePanel
+      return refreshPhaseA({ triggerPhaseB: triggerPhaseBFlag, forcePhaseB }).catch((err) => {
+        reportFailure(err)
+        return null
+      })
+    },
+
+    /** Re-applies snoozes and pending answers to the latest open read and broadcasts. */
+    async republishCurrent(): Promise<Board> {
+      if (latestRead) return publishOpen(latestRead)
+      return this.refreshForPanel()
+    },
+
+    /** Resolves which server owns an item/chat/bot using open + recent Done items. */
+    async where(key: Parameters<typeof environmentOf>[1]): Promise<Environment> {
+      const board = latestRead ?? cachedSnapshot ?? (await refreshPhaseA().catch(() => null))
+      return environmentOf(board, key, latestDone?.doneItems ?? [])
+    }
+  }
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  const controller = createBoardController({
+    runner: orcaCli,
+    avatars: botAvatars,
+    groups: storedGroups,
+    storage: {
+      get: (key) => orca.storage.get(key),
+      set: (key, value) => orca.storage.set(key, value as never)
+    },
+    onBoardChanged: (board) => orca.panels.post('board.changed', board),
+    onDoneChanged: (payload) => orca.panels.post('board.done.changed', payload),
+    onHealthChanged: (payload) => orca.panels.post('board.health.changed', payload),
+    onStatusBar: (line) =>
+      orca.host.call('statusBar.update', { id: STATUS_ITEM, ...line }).then(
+        () => undefined,
+        () => undefined
+      ),
+    onNotify: (note) =>
+      orca.host.call('notifications.show', note).then(
+        () => undefined,
+        () => undefined
+      ),
+    onLog: (msg) => orca.log(msg)
+  })
 
   const applySettings = async () => {
     const lang = await orca.settings.get('language').catch(() => undefined)
     setLanguage(resolveLanguage(lang))
     const rawDays = await orca.settings.get('doneWindowDays').catch(() => undefined)
-    doneWindowDays = normalizeDoneWindowDays(rawDays, DEFAULT_DONE_WINDOW_DAYS)
+    controller.setDoneWindowDays(normalizeDoneWindowDays(rawDays, DEFAULT_DONE_WINDOW_DAYS))
   }
 
-  void applySettings()
-    .then(() => read())
-    .catch(log)
+  void controller
+    .hydrateCache()
+    .then(() => applySettings())
+    .then(() => controller.refreshBackground('startup'))
+
   orca.settings.onDidChange(() => {
-    void applySettings()
-      .then(() => read())
-      .catch(log)
+    void applySettings().then(() => controller.refreshBackground('settings'))
   })
-  setInterval(() => void read().catch(log), POLL_MS)
+
+  setInterval(() => void controller.refreshBackground('poll'), POLL_MS)
+
   let settle: ReturnType<typeof setTimeout> | undefined
   orca.events.on('agent.status.changed', () => {
     clearTimeout(settle)
-    settle = setTimeout(() => void read().catch(log), SETTLE_MS)
+    settle = setTimeout(() => void controller.refreshBackground('event'), SETTLE_MS)
   })
 
   orca.commands.register('pmo-kanban.open', () => openPanel(orcaCli))
   orca.commands.register('pmo-kanban.refresh', async () => {
-    await read()
+    await controller.refreshForPanel()
     return 'Refreshed PMO Kanban board.'
   })
-  orca.panels.handle('board.load', () => (latest && Date.now() - latest.loadedAt < FRESH_MS ? latest : read()))
-  orca.panels.handle('board.refresh', () => read())
+
+  orca.panels.handle('board.load', () => controller.getBoardForPanel())
+  orca.panels.handle('board.refresh', () => controller.refreshForPanel())
+  orca.panels.handle('board.done', (request) => controller.getDoneForPanel(Boolean(request?.force)))
+  orca.panels.handle('board.health', (request) => controller.getHealthForPanel(Boolean(request?.force)))
+
   orca.panels.handle('item.answer', async ({ number, answers, bot }) => {
-    const sent = await answered()
+    const sent = await controller.readAnswered()
     const result = await answerItem(
       orcaCli,
       number,
       answers,
       sent[String(number)]?.question ?? null,
-      await where({ bot, number })
+      await controller.where({ bot, number })
     )
     if (result.sent && result.question) {
+      const latestRead = controller.getLatestRead()
       const open = new Map((latestRead?.items ?? []).map((item) => [String(item.number), item.questionId]))
       const kept = Object.fromEntries(Object.entries(sent).filter(([key, entry]) => open.get(key) === entry.question))
       kept[String(number)] = { question: result.question, at: Date.now() }
       await orca.storage.set(ANSWERS_KEY, kept)
-      if (latestRead) await publish(latestRead)
+      if (latestRead) await controller.republishCurrent()
     }
-    if (result.sent) setTimeout(() => void read().catch(log), SETTLE_MS)
+    if (result.sent) setTimeout(() => void controller.refreshBackground('answer'), SETTLE_MS)
     return result
   })
+
   orca.panels.handle('item.snooze', async ({ number, until }) => {
     const now = Date.now()
-    const kept = Object.fromEntries(Object.entries(await snoozes()).filter(([, end]) => end > now))
+    const kept = Object.fromEntries(Object.entries(await controller.readSnoozes()).filter(([, end]) => end > now))
     if (until === null || until <= now) {
       delete kept[String(number)]
-      known?.set(number, latestRead?.items.find((item) => item.number === number)?.bot ?? '')
+      const latestRead = controller.getLatestRead()
+      controller.getKnown()?.set(number, latestRead?.items.find((item) => item.number === number)?.bot ?? '')
     } else kept[String(number)] = until
     await orca.storage.set(SNOOZES_KEY, kept)
-    return latestRead ? publish(latestRead) : read()
+    return controller.republishCurrent()
   })
-  orca.panels.handle('item.show', async ({ number, bot }) => showItem(orcaCli, number, await where({ bot, number })))
+
+  orca.panels.handle('item.show', async ({ number, bot }) =>
+    showItem(orcaCli, number, await controller.where({ bot, number }))
+  )
+
   orca.panels.handle('chat.open', async ({ chatId, bot }) =>
     openChat(
       orcaCli,
       (workspaceId) => orca.host.call('workspace.open', { workspaceId }),
       chatId,
-      groups,
-      await where({ bot, chatId }),
+      controller.getStoredGroups(),
+      await controller.where({ bot, chatId }),
       async () => (await orca.host.call('workspace.list', undefined)).workspaces
     )
   )
+
   orca.panels.handle('workspace.open', async ({ workspaceId, host }) => {
     try {
       const target = host
@@ -695,6 +1259,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { opened: false, reason: error instanceof Error ? error.message : String(error) }
     }
   })
+
   orca.panels.handle('item.focus', (request) => {
     orca.panels.post('item.focus', { number: request.number, open: request.open ?? [], unfold: request.unfold })
     return { posted: true }

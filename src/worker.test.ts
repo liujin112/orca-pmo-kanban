@@ -597,7 +597,7 @@ test('done window fetches at most one bounded page per bot and filters to recent
   // Done fetching is strictly bounded to one page per bot (never follows nextCursor)
   const doneCalls = calls.filter((args) => args.includes('--status') && args.includes('done'))
   assert.equal(doneCalls.length, 2)
-  assert.ok(doneCalls.every((args) => args.includes('--limit') && args[args.indexOf('--limit') + 1] === '50'))
+  assert.ok(doneCalls.every((args) => args.includes('--limit') && args[args.indexOf('--limit') + 1] === '30'))
   assert.ok(doneCalls.every((args) => !args.includes('--cursor')))
   const remoteDone = doneCalls.find((args) => args.includes('data-bot'))!
   assert.ok(remoteDone.includes('--environment') && remoteDone.includes('build-box'))
@@ -670,4 +670,275 @@ test('loadWorkspaceHealth queries local + uncovered paired servers and degrades 
   assert.equal(broken.idleWorktrees, 0)
   assert.equal(broken.needsYouCount, 2)
   assert.equal(broken.error, 'worktree ps timed out')
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function memoryStorage(initial: Record<string, unknown> = {}) {
+  const store = new Map<string, unknown>(Object.entries(initial))
+  return {
+    store,
+    async get(key: string) {
+      return store.get(key) ?? null
+    },
+    async set(key: string, value: unknown) {
+      store.set(key, value)
+    }
+  }
+}
+
+test('two-phase progressive refresh delivers open items immediately even when Done and Health hang or fail', async () => {
+  const { createBoardController, HEALTH_TIMEOUT_MS, DONE_TIMEOUT_MS, OPEN_TIMEOUT_MS } = await import('./worker')
+  const { MAX_POST_BYTES, MAX_RPC_BYTES } = await import('./payload')
+
+  const doneGate = deferred<string>()
+  const healthGate = deferred<string>()
+  const timeouts: Record<string, number | undefined> = {}
+  const boardPushes: unknown[] = []
+  const donePushes: unknown[] = []
+  const healthPushes: unknown[] = []
+
+  const runner = async (args: string[], options?: { timeoutMs?: number }) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return envelope({
+        bots: [
+          { id: 'b1', name: 'frontend-bot' },
+          { id: 'b2', name: 'data-bot' }
+        ]
+      })
+    }
+    if (args[0] === 'worktree' && args[1] === 'ps') {
+      timeouts.health = options?.timeoutMs
+      return healthGate.promise
+    }
+    if (args.includes('--status') && args.includes('done')) {
+      timeouts.done = options?.timeoutMs
+      return doneGate.promise
+    }
+    timeouts.open = options?.timeoutMs
+    const bot = args[args.indexOf('--bot') + 1]
+    return envelope({
+      items: [{ number: bot === 'frontend-bot' ? 11 : 12, status: 'needs_you', title: `Open ${bot}`, createdAt: NOW }]
+    })
+  }
+
+  const storage = memoryStorage()
+  const controller = createBoardController({
+    runner,
+    avatars: async () => ({ 'frontend-bot': `data:image/png;base64,${'Z'.repeat(600_000)}` }),
+    groups: async () => [],
+    storage,
+    onBoardChanged: (b) => boardPushes.push(b),
+    onDoneChanged: (d) => donePushes.push(d),
+    onHealthChanged: (h) => healthPushes.push(h),
+    now: () => NOW
+  })
+
+  // Phase A resolves immediately BEFORE Done or Health settle!
+  const board = await controller.getBoardForPanel()
+  assert.deepEqual(
+    board.items.map((row) => row.number),
+    [11, 12]
+  )
+  assert.equal(board.doneItems, undefined)
+  assert.equal(board.health, undefined)
+  assert.equal(board.avatars['frontend-bot'], undefined)
+  assert.ok(Buffer.byteLength(JSON.stringify(board), 'utf8') <= MAX_RPC_BYTES)
+  assert.equal(timeouts.open, OPEN_TIMEOUT_MS)
+  assert.equal(donePushes.length, 0)
+  assert.equal(healthPushes.length, 0)
+
+  // Now fail Health (simulating timeout) and resolve Done later
+  healthGate.reject(new Error('orca timed out after 8000 ms'))
+  doneGate.resolve(
+    envelope({
+      items: [{ number: 201, status: 'done', title: 'Shipped fix', createdAt: NOW - 2 * DAY, closedAt: NOW - DAY }]
+    })
+  )
+
+  const [doneRes, healthRes] = await Promise.all([controller.getDoneForPanel(), controller.getHealthForPanel()])
+  assert.equal(timeouts.done, DONE_TIMEOUT_MS)
+  assert.equal(timeouts.health, HEALTH_TIMEOUT_MS)
+  assert.ok(doneRes.doneItems.length >= 1)
+  assert.equal(healthRes.health.activeWorkers, 0)
+  assert.equal(healthRes.health.error, 'orca timed out after 8000 ms')
+  assert.ok(boardPushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_POST_BYTES))
+  assert.ok(donePushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_POST_BYTES))
+  assert.ok(healthPushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_POST_BYTES))
+})
+
+test('instant cached snapshot paint returns immediately while coalescing concurrent background refreshes', async () => {
+  const { BOARD_CACHE_KEY, createBoardController } = await import('./worker')
+
+  const cachedBoard = {
+    items: [item({ number: 7, bot: 'frontend-bot', status: 'needs_you', title: 'Cached item' })],
+    doneWindowDays: 7,
+    failures: [],
+    loadedAt: NOW - 60_000,
+    allBots: ['frontend-bot'],
+    groups: [],
+    avatars: {},
+    snoozedHere: [],
+    servers: {}
+  }
+  const storage = memoryStorage({ [BOARD_CACHE_KEY]: cachedBoard })
+  const listGate = deferred<string>()
+  let listCalls = 0
+  let openCalls = 0
+  const pushedBoards: { items: { number: number }[]; refreshing?: boolean; fromCache?: boolean }[] = []
+
+  const runner = async (args: string[]) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      listCalls++
+      return listGate.promise
+    }
+    if (args[0] === 'worktree') return envelope({ worktrees: [] })
+    if (args.includes('--status')) return envelope({ items: [] })
+    openCalls++
+    return envelope({
+      items: [{ number: 8, status: 'in_progress', title: 'Fresh item', createdAt: NOW }]
+    })
+  }
+
+  const controller = createBoardController({
+    runner,
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage,
+    onBoardChanged: (b) => pushedBoards.push(b),
+    onDoneChanged: () => undefined,
+    onHealthChanged: () => undefined,
+    now: () => NOW
+  })
+
+  // Concurrent panel opens + background event trigger while Phase A is blocked on listGate
+  const [first, second] = await Promise.all([controller.getBoardForPanel(), controller.getBoardForPanel()])
+  const bgPromise = controller.refreshBackground('event')
+
+  // Panel got instant cached paint immediately!
+  assert.equal(first.fromCache, true)
+  assert.equal(first.refreshing, true)
+  assert.deepEqual(
+    first.items.map((r) => r.number),
+    [7]
+  )
+  assert.equal(second.fromCache, true)
+  assert.equal(listCalls, 1)
+
+  // Now complete Phase A
+  listGate.resolve(envelope({ bots: [{ id: 'b1', name: 'frontend-bot' }] }))
+  await bgPromise
+
+  // Coalesced into a single bot list + single open items read, and pushed fresh board with refreshing=false
+  assert.equal(listCalls, 1)
+  assert.equal(openCalls, 1)
+  assert.ok(pushedBoards.length >= 1)
+  const latestPush = pushedBoards.at(-1)!
+  assert.equal(latestPush.refreshing, false)
+  assert.equal(latestPush.fromCache, false)
+  assert.deepEqual(
+    latestPush.items.map((r) => r.number),
+    [8]
+  )
+})
+
+test('Done & Health TTL caching, forced refresh coalescing, doneWindowDays=0 skip, and idle poll throttling', async () => {
+  const { createBoardController } = await import('./worker')
+
+  let clock = NOW
+  let listCalls = 0
+  let doneCalls = 0
+  let healthCalls = 0
+  const runner = async (args: string[]) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      listCalls++
+      return envelope({ bots: [{ id: 'b1', name: 'frontend-bot' }] })
+    }
+    if (args[0] === 'worktree') {
+      healthCalls++
+      return envelope({ worktrees: [] })
+    }
+    if (args.includes('--status') && args.includes('done')) {
+      doneCalls++
+      return envelope({
+        items: [{ number: 99, status: 'done', title: 'Done task', createdAt: clock - DAY, closedAt: clock - 1000 }]
+      })
+    }
+    return envelope({
+      items: [{ number: 1, status: 'needs_you', title: 'Open task', createdAt: clock }]
+    })
+  }
+
+  const controller = createBoardController({
+    runner,
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage: memoryStorage(),
+    onBoardChanged: () => undefined,
+    onDoneChanged: () => undefined,
+    onHealthChanged: () => undefined,
+    now: () => clock,
+    freshMs: 15_000,
+    doneTtlMs: 90_000,
+    healthTtlMs: 45_000,
+    idlePollMs: 120_000,
+    panelActiveMs: 60_000
+  })
+
+  // Initial load + Phase B
+  await controller.getBoardForPanel()
+  await Promise.all([controller.getDoneForPanel(), controller.getHealthForPanel()])
+  assert.equal(listCalls, 1)
+  assert.equal(doneCalls, 1)
+  assert.equal(healthCalls, 1)
+
+  // Within TTL (10s later): Done and Health return from cache with ZERO CLI calls
+  clock += 10_000
+  await Promise.all([controller.getDoneForPanel(), controller.getHealthForPanel()])
+  assert.equal(doneCalls, 1)
+  assert.equal(healthCalls, 1)
+
+  // Past Health TTL (50s total), still within Done TTL (90s): only Health re-fetches
+  clock += 40_000
+  await Promise.all([controller.getDoneForPanel(), controller.getHealthForPanel()])
+  assert.equal(doneCalls, 1)
+  assert.equal(healthCalls, 2)
+
+  // Past Done TTL (100s total): Done re-fetches
+  clock += 50_000
+  await controller.getDoneForPanel()
+  assert.equal(doneCalls, 2)
+
+  // Explicit refresh + immediate forced panel RPCs coalesce without duplicate Done/Health calls
+  clock += 5_000
+  await controller.refreshForPanel()
+  await Promise.all([controller.getDoneForPanel(true), controller.getHealthForPanel(true)])
+  assert.equal(doneCalls, 3)
+  assert.equal(healthCalls, 3)
+
+  // Setting doneWindowDays=0 skips Done CLI calls completely
+  controller.setDoneWindowDays(0)
+  const disabled = await controller.getDoneForPanel(true)
+  assert.equal(disabled.doneWindowDays, 0)
+  assert.deepEqual(disabled.doneItems, [])
+  assert.equal(doneCalls, 3)
+
+  // When panel goes idle (> panelActiveMs), background poll skips Phase B and respects idlePollMs
+  clock += 70_000 // > 60s panelActiveMs, but only 70s since last Phase A (< 120s idlePollMs)
+  const beforeList = listCalls
+  await controller.refreshBackground('poll')
+  assert.equal(listCalls, beforeList) // gentle idle poll skipped!
+
+  clock += 60_000 // 130s since last Phase A (> 120s idlePollMs), panel still idle
+  await controller.refreshBackground('poll')
+  assert.equal(listCalls, beforeList + 1) // Phase A ran for status bar
+  assert.equal(healthCalls, 3) // Phase B skipped while no panel is active!
 })

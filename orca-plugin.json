@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pmo-kanban",
   "name": "PMO Kanban",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Multi-bot PMO Kanban board in Orca with configurable workstream swimlanes, Needs-you triage and inline replies, 7-day Done review, and real-time worktree health.",
   "author": {
     "name": "liujin112",

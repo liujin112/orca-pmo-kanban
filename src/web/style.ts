@@ -60,7 +60,12 @@ main.wide-main { padding: 16px 20px 28px; gap: 12px; max-width: 1800px; margin: 
 .icon-button:focus-visible, .bot:focus-visible, .item:focus-visible, .group-head:focus-visible, .more:focus-visible, select:focus-visible, .view-tab:focus-visible, .health-pill:focus-visible, .swimlane-head:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+@keyframes pulse-dot { 0%, 100% { opacity: .35; transform: scale(.85); } 50% { opacity: 1; transform: scale(1); } }
+@media (prefers-reduced-motion: reduce) { .spin, .sync-dot, .health-dot.loading { animation: none; } }
+
+.sync-pill { display: inline-flex; align-items: center; gap: 4px; margin-left: 4px; padding: 0 6px; height: 16px; border-radius: 999px; border: 1px solid var(--border); background: color-mix(in srgb, var(--muted) 75%, transparent); color: var(--muted-fg); font-size: 10px; font-weight: 500; vertical-align: middle; }
+.sync-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--fresh); flex: none; animation: pulse-dot 1.2s ease-in-out infinite; }
+.kcol-empty.loading-pill { display: inline-flex; align-items: center; justify-content: center; gap: 5px; width: 100%; }
 
 /* Real-time Workspace & Worker Health Strip */
 .health-wrap { display: flex; flex-direction: column; gap: 6px; padding: 0 4px; }
@@ -69,11 +74,13 @@ main.wide-main { padding: 16px 20px 28px; gap: 12px; max-width: 1800px; margin: 
 .health-pill:hover { background: var(--hover); color: var(--fg); }
 .health-pill.static { cursor: default; }
 .health-pill.static:hover { background: color-mix(in srgb, var(--muted) 70%, transparent); color: var(--muted-fg); }
+.health-pill.loading { opacity: .82; }
 .health-pill.active { color: var(--fg); border-color: color-mix(in srgb, var(--success) 40%, var(--border)); }
 .health-pill.warn { color: var(--fg); border-color: color-mix(in srgb, var(--needs) 35%, var(--border)); }
 .health-pill.needs { color: var(--needs); border-color: color-mix(in srgb, var(--needs) 45%, var(--border)); }
 .health-pill.done-toggle.on { color: var(--fg); background: color-mix(in srgb, var(--success) 16%, transparent); border-color: color-mix(in srgb, var(--success) 45%, transparent); }
 .health-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--waiting); flex: none; }
+.health-dot.loading { animation: pulse-dot 1.2s ease-in-out infinite; }
 .health-dot.working { background: var(--success); box-shadow: 0 0 0 2px color-mix(in srgb, var(--success) 30%, transparent); }
 .health-dot.idle { background: var(--needs); }
 .health-dot.needs { background: var(--needs); }

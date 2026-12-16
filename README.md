@@ -22,7 +22,7 @@ Track every open item and recent completion across local and paired-server Orca 
   - Full keyboard support (`J`/`K`, `1`–`9`, `Enter`, `←`/`→`, `R`, `C`, `?`).
 - **7-Day Done Window (`Done (7d)`)**:
   - Configurable `doneWindowDays` setting (`0`–`30`, default `7`; `0` disables Done fetching).
-  - Bounded single-page fetch (`--status done --limit 50`) per bot so polling stays fast.
+  - Bounded single-page fetch (`--status done --limit 30`) loaded asynchronously off the critical path with TTL caching so open items paint instantly.
 - **Real-Time Workspace & Worker Health Strip**:
   - Top health strip displaying live **working agents**, **idle non-bot-home worktrees (24h)**, and **needs-you** counts from `orca worktree ps --since 24h --json`.
   - Click to expand the health drawer listing active workers and stale idle worktrees, and jump directly to any workspace.

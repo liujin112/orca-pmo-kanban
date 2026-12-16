@@ -1,13 +1,17 @@
 // Each bot's mascot, as Orca's own bot list draws it. A bot's folder holds `bot.json` with
-// `"avatar": "mascot:N1"`, and the Orca app ships the drawings; both are read from disk, so the panel
-// gets them as data URLs and never touches the network.
-import { readdir, readFile } from 'node:fs/promises'
+// `"avatar": "mascot:N1"` (or `"upload:<id>"`), and the Orca app ships the mascot drawings; both are
+// read from disk so the panel gets data URLs without touching the network. Oversized uploads are
+// skipped before reading so IPC responses stay well below Orca's 1 MiB cap.
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, win32 } from 'node:path'
+import { MAX_AVATAR_DATA_URL_BYTES, MAX_TOTAL_AVATARS_BYTES, trimAvatars } from '../payload'
 import { readEnv } from './exec'
 
 const BOTS_DIR = join(homedir(), '.orca', 'bots')
 const MASCOT = /^mascot:([A-Z]\d)$/
+/** Raw file-size ceiling before base64 encoding (~4/3 expansion -> stays <= MAX_AVATAR_DATA_URL_BYTES). */
+export const MAX_UPLOAD_RAW_BYTES = Math.floor((MAX_AVATAR_DATA_URL_BYTES * 3) / 4) - 64
 
 export type AssetDirsOptions = {
   platform?: NodeJS.Platform
@@ -68,9 +72,30 @@ const IMAGE_TYPES: Record<string, string> = {
   gif: 'image/gif'
 }
 
+const uploadCache = new Map<string, { mtimeMs: number; size: number; dataUrl: string }>()
+
+async function readUploadAvatar(folderPath: string, maxRawBytes = MAX_UPLOAD_RAW_BYTES): Promise<string | null> {
+  const files = await readdir(folderPath)
+  const file = files.find((f) => /^avatar\.[a-z]+$/i.test(f) && IMAGE_TYPES[f.split('.')[1]!.toLowerCase()])
+  if (!file) return null
+  const fullPath = join(folderPath, file)
+  const info = await stat(fullPath)
+  if (!info.isFile() || info.size <= 0 || info.size > maxRawBytes) return null
+  const cached = uploadCache.get(fullPath)
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.dataUrl
+  const data = await readFile(fullPath)
+  if (data.byteLength > maxRawBytes) return null
+  const dataUrl = `data:${IMAGE_TYPES[file.split('.')[1]!.toLowerCase()]};base64,${data.toString('base64')}`
+  uploadCache.set(fullPath, { mtimeMs: info.mtimeMs, size: info.size, dataUrl })
+  return dataUrl
+}
+
 /** The picture each bot whose `bot.json` says `"avatar": "upload:<id>"` keeps beside it as `avatar.<ext>`,
- *  as a data URL keyed by bot name. Orca stores an uploaded avatar in the bot's own folder. */
-export async function uploadsByBot(botsDir = BOTS_DIR): Promise<Map<string, string>> {
+ *  as a data URL keyed by bot name. Oversized uploads are skipped so panel IPC payloads stay small. */
+export async function uploadsByBot(
+  botsDir = BOTS_DIR,
+  maxRawBytes = MAX_UPLOAD_RAW_BYTES
+): Promise<Map<string, string>> {
   const found = new Map<string, string>()
   const folders = await readdir(botsDir).catch(() => [] as string[])
   await Promise.all(
@@ -81,11 +106,8 @@ export async function uploadsByBot(botsDir = BOTS_DIR): Promise<Map<string, stri
           avatar?: unknown
         }
         if (typeof bot.name !== 'string' || typeof bot.avatar !== 'string' || !UPLOAD.test(bot.avatar)) return
-        const files = await readdir(join(botsDir, folder))
-        const file = files.find((f) => /^avatar\.[a-z]+$/i.test(f) && IMAGE_TYPES[f.split('.')[1].toLowerCase()])
-        if (!file) return
-        const data = await readFile(join(botsDir, folder, file))
-        found.set(bot.name, `data:${IMAGE_TYPES[file.split('.')[1].toLowerCase()]};base64,${data.toString('base64')}`)
+        const dataUrl = await readUploadAvatar(join(botsDir, folder), maxRawBytes)
+        if (dataUrl) found.set(bot.name, dataUrl)
       } catch {
         // a folder without a readable bot.json or picture gets no upload
       }
@@ -99,43 +121,72 @@ export function mascotFile(files: readonly string[], mascot: string): string | u
   return files.find((file) => new RegExp(`^${mascot}-[A-Za-z0-9_-]+\\.svg$`).test(file))
 }
 
-const cache = new Map<string, string>()
+const mascotCache = new Map<string, string>()
 
 /**
- * Each named bot's mascot as a data URL. A bot whose folder is not on this computer (one of a
- * paired server) or an app whose drawings are elsewhere gets none: the panel draws its initial,
- * never an error.
+ * Each named bot's mascot or bounded uploaded avatar as a data URL. A bot whose folder is not on
+ * this computer (one of a paired server), whose uploaded image exceeds the size budget, or an app
+ * whose drawings are elsewhere gets none: the panel draws its initial, never an error.
  */
 export async function botAvatars(
   names: readonly string[],
   botsDir = BOTS_DIR,
-  appAssets: readonly string[] = APP_ASSETS
+  appAssets: readonly string[] = APP_ASSETS,
+  maxRawBytes = MAX_UPLOAD_RAW_BYTES
 ): Promise<Record<string, string>> {
-  const uploads = await uploadsByBot(botsDir).catch(() => new Map<string, string>())
-  const uploaded: Record<string, string> = {}
+  const wanted = new Set(names)
+  if (!wanted.size) return {}
+
+  const uploads = new Map<string, string>()
+  const mascots = new Map<string, string>()
+  const folders = await readdir(botsDir).catch(() => [] as string[])
+  await Promise.all(
+    folders.map(async (folder) => {
+      try {
+        const folderPath = join(botsDir, folder)
+        const bot = JSON.parse(await readFile(join(folderPath, 'bot.json'), 'utf8')) as {
+          name?: unknown
+          avatar?: unknown
+        }
+        if (typeof bot.name !== 'string' || !wanted.has(bot.name) || typeof bot.avatar !== 'string') return
+        if (UPLOAD.test(bot.avatar)) {
+          const dataUrl = await readUploadAvatar(folderPath, maxRawBytes)
+          if (dataUrl) uploads.set(bot.name, dataUrl)
+          return
+        }
+        const mascot = MASCOT.exec(bot.avatar)?.[1]
+        if (mascot) mascots.set(bot.name, mascot)
+      } catch {
+        // a folder without a readable bot.json is not a bot
+      }
+    })
+  )
+
+  const avatars: Record<string, string> = {}
   for (const name of names) {
     const src = uploads.get(name)
-    if (src) uploaded[name] = src
+    if (src) avatars[name] = src
   }
-  const mascots = await mascotsByBot(botsDir).catch(() => new Map<string, string>())
-  if (!mascots.size) return uploaded
+  if (!mascots.size) return trimAvatars(avatars, MAX_AVATAR_DATA_URL_BYTES, MAX_TOTAL_AVATARS_BYTES)
+
   for (const dir of appAssets) {
     const files = await readdir(dir).catch(() => null)
     if (!files) continue
-    const avatars: Record<string, string> = { ...uploaded }
     for (const name of names) {
       if (avatars[name]) continue
       const mascot = mascots.get(name)
       const file = mascot && mascotFile(files, mascot)
       if (!file) continue
-      if (!cache.has(file)) {
-        const svg = await readFile(join(dir, file)).catch(() => null)
-        if (!svg) continue
-        cache.set(file, `data:image/svg+xml;base64,${svg.toString('base64')}`)
+      const cacheKey = join(dir, file)
+      if (!mascotCache.has(cacheKey)) {
+        const svg = await readFile(cacheKey).catch(() => null)
+        if (!svg || svg.byteLength > maxRawBytes) continue
+        mascotCache.set(cacheKey, `data:image/svg+xml;base64,${svg.toString('base64')}`)
       }
-      avatars[name] = cache.get(file)!
+      const cached = mascotCache.get(cacheKey)
+      if (cached) avatars[name] = cached
     }
-    return avatars
+    break
   }
-  return uploaded
+  return trimAvatars(avatars, MAX_AVATAR_DATA_URL_BYTES, MAX_TOTAL_AVATARS_BYTES)
 }

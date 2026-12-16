@@ -7,17 +7,23 @@ import type { WorkspaceHealth } from '../protocol'
 
 export function HealthStrip({
   health,
+  healthLoading = false,
   needsYouCount,
   doneCount,
   doneWindowDays,
+  doneLoading = false,
+  doneLoaded = false,
   showDone,
   onToggleDone,
   onOpenWorkspace
 }: {
   health: WorkspaceHealth | undefined
+  healthLoading?: boolean
   needsYouCount: number
   doneCount: number
   doneWindowDays: number
+  doneLoading?: boolean
+  doneLoaded?: boolean
   showDone: boolean
   onToggleDone: () => void
   onOpenWorkspace: (workspaceId: string, host: string | null) => void
@@ -27,25 +33,36 @@ export function HealthStrip({
   const now = health?.loadedAt ?? Date.now()
   const activeWorkers = health?.activeWorkers ?? 0
   const idleWorktrees = health?.idleWorktrees ?? 0
+  const pendingInitialHealth = healthLoading && !health
+  const pendingInitialDone = doneLoading && !doneLoaded
 
   return html`<section class="health-wrap" aria-label=${strings.stripLabel}>
     <div class="health-strip">
-      <button
-        class=${`health-pill${activeWorkers > 0 ? ' active' : ''}`}
-        aria-expanded=${drawerOpen}
-        onClick=${() => setDrawerOpen(!drawerOpen)}
-      >
-        <span class=${`health-dot${activeWorkers > 0 ? ' working' : ''}`}></span>
-        <span class="tabular">${strings.working(activeWorkers)}</span>
-      </button>
-      <button
-        class=${`health-pill${idleWorktrees > 0 ? ' warn' : ''}`}
-        aria-expanded=${drawerOpen}
-        onClick=${() => setDrawerOpen(!drawerOpen)}
-      >
-        <span class=${`health-dot${idleWorktrees > 0 ? ' idle' : ''}`}></span>
-        <span class="tabular">${strings.idle(idleWorktrees)}</span>
-      </button>
+      ${
+        pendingInitialHealth
+          ? html`<span class="health-pill static loading" role="status">
+              <span class="health-dot loading"></span>
+              <span>${strings.loading}</span>
+            </span>`
+          : html`<button
+                class=${`health-pill${activeWorkers > 0 ? ' active' : ''}${healthLoading ? ' loading' : ''}`}
+                aria-expanded=${drawerOpen}
+                onClick=${() => setDrawerOpen(!drawerOpen)}
+              >
+                <span
+                  class=${`health-dot${activeWorkers > 0 ? ' working' : ''}${healthLoading ? ' loading' : ''}`}
+                ></span>
+                <span class="tabular">${strings.working(activeWorkers)}</span>
+              </button>
+              <button
+                class=${`health-pill${idleWorktrees > 0 ? ' warn' : ''}${healthLoading ? ' loading' : ''}`}
+                aria-expanded=${drawerOpen}
+                onClick=${() => setDrawerOpen(!drawerOpen)}
+              >
+                <span class=${`health-dot${idleWorktrees > 0 ? ' idle' : ''}${healthLoading ? ' loading' : ''}`}></span>
+                <span class="tabular">${strings.idle(idleWorktrees)}</span>
+              </button>`
+      }
       <span class=${`health-pill static${needsYouCount > 0 ? ' needs' : ''}`}>
         <span class=${`health-dot${needsYouCount > 0 ? ' needs' : ''}`}></span>
         <span class="tabular">${strings.needsYou(needsYouCount)}</span>
@@ -53,12 +70,14 @@ export function HealthStrip({
       ${
         doneWindowDays > 0
           ? html`<button
-              class=${`health-pill done-toggle${showDone ? ' on' : ''}`}
+              class=${`health-pill done-toggle${showDone ? ' on' : ''}${doneLoading ? ' loading' : ''}`}
               aria-pressed=${showDone}
               onClick=${onToggleDone}
             >
-              <span class="health-dot done"></span>
-              <span class="tabular">${t().doneCount(doneCount, doneWindowDays)}</span>
+              <span class=${`health-dot done${doneLoading ? ' loading' : ''}`}></span>
+              <span class="tabular">
+                ${pendingInitialDone ? t().panel.doneLoadingPill(doneWindowDays) : t().doneCount(doneCount, doneWindowDays)}
+              </span>
             </button>`
           : null
       }

@@ -9,12 +9,14 @@ import { matchSwimlane, resolveSwimlanesState, type StoredSwimlanes } from '../s
 import type {
   Board,
   BotItem,
+  DonePayload,
   FocusRequest,
   ItemDetail,
   ItemStatus,
   LinkedPr,
   SwimlaneConfig,
-  ViewMode
+  ViewMode,
+  WorkspaceHealth
 } from '../protocol'
 import { plainText } from '../detail'
 import { HealthStrip } from './health-strip'
@@ -52,8 +54,9 @@ function shownReplies<Reply extends { recommended: boolean }>(replies: Reply[]):
 }
 /** How long a reply sent from a row/card can still be taken back. */
 const UNDO_MS = 4_000
-const FIRST_READ_RETRIES = 3
-const RETRY_AFTER_MS = 3_000
+const FIRST_READ_RETRIES = 2
+const RETRY_AFTER_MS = 1_500
+const NON_RETRYABLE_ERROR = /more than 1 mib|too_large|too large|invalid_request|unknown_method|not_permitted/i
 
 const PATHS = {
   refresh: [
@@ -1386,9 +1389,28 @@ export function App({
   initialShowDone?: boolean
   onSurfaceStateChange?: (next: { view: ViewMode; showDone: boolean }) => void
 }) {
-  const [board, setBoard] = useState<Board | null>(null)
+  const [openBoard, setOpenBoard] = useState<Board | null>(null)
+  const [doneState, setDoneState] = useState<DonePayload | null>(null)
+  const [healthState, setHealthState] = useState<WorkspaceHealth | undefined>(undefined)
+  const [doneLoading, setDoneLoading] = useState(false)
+  const [healthLoading, setHealthLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+
+  const board = useMemo<Board | null>(() => {
+    if (!openBoard) return null
+    const merged: Board = {
+      ...openBoard,
+      doneItems: doneState?.doneItems ?? openBoard.doneItems ?? [],
+      doneWindowDays: doneState?.doneWindowDays ?? openBoard.doneWindowDays ?? 0
+    }
+    const activeHealth = healthState ?? openBoard.health
+    if (activeHealth) merged.health = activeHealth
+    return merged
+  }, [openBoard, doneState, healthState])
+
+  const hasBoardRef = useRef(false)
+  hasBoardRef.current = openBoard !== null
   const [scope, setScope] = useState<Scope>(EVERY_BOT)
   const [open, setOpen] = useState<GroupKey[]>(DEFAULT_OPEN)
   const [uncapped, setUncapped] = useState<GroupKey[]>([])
@@ -1482,21 +1504,55 @@ export function App({
 
   const retry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
+  async function loadDone(force = false): Promise<void> {
+    setDoneLoading(true)
+    try {
+      const payload = await orca.plugin.request('board.done', force ? { force: true } : undefined, {
+        timeoutMs: 30_000
+      })
+      setDoneState(payload)
+    } catch {
+      // Non-blocking: Done failures never disrupt open items
+    } finally {
+      setDoneLoading(false)
+    }
+  }
+
+  async function loadHealth(force = false): Promise<void> {
+    setHealthLoading(true)
+    try {
+      const payload = await orca.plugin.request('board.health', force ? { force: true } : undefined, {
+        timeoutMs: 25_000
+      })
+      setHealthState(payload.health)
+    } catch {
+      // Non-blocking: Health failures never disrupt open items
+    } finally {
+      setHealthLoading(false)
+    }
+  }
+
   async function refresh(attempt = 0, force = false): Promise<void> {
+    clearTimeout(retry.current)
     setLoading(true)
     let retrying = false
     try {
       const method = force ? 'board.refresh' : 'board.load'
-      setBoard(await orca.plugin.request(method, undefined, { timeoutMs: 45_000 }))
-      setDetails({})
+      const next = await orca.plugin.request(method, undefined, { timeoutMs: 25_000 })
+      setOpenBoard(next)
+      if (force) setDetails({})
       setError(null)
+      if ((next.doneWindowDays ?? 0) > 0) void loadDone(force)
+      else setDoneState({ doneItems: [], doneWindowDays: 0, loadedAt: next.loadedAt, loading: false })
+      void loadHealth(force)
     } catch (failure) {
-      if (attempt < FIRST_READ_RETRIES) {
+      const message = failure instanceof Error ? failure.message : String(failure)
+      if (!hasBoardRef.current && attempt < FIRST_READ_RETRIES && !NON_RETRYABLE_ERROR.test(message)) {
         retrying = true
         retry.current = setTimeout(() => void refresh(attempt + 1, force), RETRY_AFTER_MS)
         return
       }
-      setError(failure instanceof Error ? failure.message : String(failure))
+      setError(message)
     } finally {
       if (!retrying) setLoading(false)
     }
@@ -1642,7 +1698,7 @@ export function App({
   async function snooze(item: BotItem, until: number | null): Promise<void> {
     if (until !== null) markSeen(item)
     try {
-      setBoard(await orca.plugin.request('item.snooze', { number: item.number, until }))
+      setOpenBoard(await orca.plugin.request('item.snooze', { number: item.number, until }))
       if (until !== null) setExpanded(null)
     } catch (failure) {
       setOpenNote({ number: item.number, text: failure instanceof Error ? failure.message : String(failure) })
@@ -1657,8 +1713,25 @@ export function App({
   }, [board])
 
   useEffect(() => {
-    const subscription = orca.plugin.on('board.changed', (next) => setBoard(next))
-    return () => subscription.dispose()
+    const subBoard = orca.plugin.on('board.changed', (next) => {
+      clearTimeout(retry.current)
+      setOpenBoard(next)
+      setError(null)
+      setLoading(false)
+    })
+    const subDone = orca.plugin.on('board.done.changed', (next) => {
+      setDoneState(next)
+      setDoneLoading(Boolean(next.loading))
+    })
+    const subHealth = orca.plugin.on('board.health.changed', (next) => {
+      setHealthState(next.health)
+      setHealthLoading(Boolean(next.loading))
+    })
+    return () => {
+      subBoard.dispose()
+      subDone.dispose()
+      subHealth.dispose()
+    }
   }, [])
 
   const [focus, setFocus] = useState<FocusRequest | null>(null)
@@ -1773,15 +1846,16 @@ export function App({
   })
 
   const strings = t().panel
+  const isRefreshing = loading || Boolean(openBoard?.refreshing)
   const refreshButton = html`<button
     class="icon-button"
     aria-label=${strings.refresh}
     title=${strings.refresh}
-    aria-disabled=${loading}
-    aria-busy=${loading}
+    aria-disabled=${isRefreshing}
+    aria-busy=${isRefreshing}
     onClick=${() => !loading && void refresh(FIRST_READ_RETRIES, true)}
   >
-    <${Icon} name="refresh" spin=${loading} />
+    <${Icon} name="refresh" spin=${isRefreshing} />
   </button>`
 
   if (!board || !view || !kanban || !swimlanesView) {
@@ -1913,7 +1987,11 @@ export function App({
       <div style="flex:1;min-width:0">
         <p class="headline">${view.headline ?? (scopeName ? strings.nothingFor(scopeName) : strings.nothing)}</p>
         <p class="since">
-          ${fresh.length ? html`<strong class="fresh-count">${strings.unread(fresh.length)}</strong>${view.since ? ' · ' : ''}` : null}${view.since ? (fresh.length ? view.since.charAt(0).toLowerCase() + view.since.slice(1) : view.since) : fresh.length ? null : strings.carryOn}
+          ${fresh.length ? html`<strong class="fresh-count">${strings.unread(fresh.length)}</strong>${view.since ? ' · ' : ''}` : null}${view.since ? (fresh.length ? view.since.charAt(0).toLowerCase() + view.since.slice(1) : view.since) : fresh.length ? null : strings.carryOn}${
+            isRefreshing
+              ? html` <span class="sync-pill" role="status"><span class="sync-dot"></span>${strings.refreshing}</span>`
+              : null
+          }
         </p>
       </div>
       <button
@@ -1938,9 +2016,12 @@ export function App({
 
     <${HealthStrip}
       health=${board.health}
+      healthLoading=${healthLoading}
       needsYouCount=${needsYouTotal}
       doneCount=${doneTotal}
       doneWindowDays=${doneWindowDays}
+      doneLoading=${doneLoading}
+      doneLoaded=${doneState !== null}
       showDone=${showDone}
       onToggleDone=${toggleShowDone}
       onOpenWorkspace=${openWorkspace}
@@ -2037,14 +2118,20 @@ export function App({
                       <header class="kcol-head">
                         <${StatusRing} status=${col.status} />
                         <span class="kcol-title">${col.label}</span>
-                        <span class="kcol-count tabular">${col.items.length}</span>
+                        <span class="kcol-count tabular">
+                          ${col.status === 'done' && doneLoading && doneState === null ? '…' : col.items.length}
+                        </span>
                       </header>
                       ${
                         col.items.length
                           ? html`<ul class="kcol-cards" aria-label=${col.label}>
                               ${col.items.map((item) => renderCard(item, true))}
                             </ul>`
-                          : html`<p class="kcol-empty muted">${strings.columnEmpty}</p>`
+                          : col.status === 'done' && doneLoading
+                            ? html`<p class="kcol-empty loading-pill muted" role="status">
+                                <span class="sync-dot"></span>${strings.loadingDone}
+                              </p>`
+                            : html`<p class="kcol-empty muted">${strings.columnEmpty}</p>`
                       }
                     </section>`
                 )}
@@ -2131,7 +2218,11 @@ export function App({
                                         ? html`<ul class="kcol-cards" aria-label=${`${lane.name} · ${colLabel}`}>
                                             ${colItems.map((item) => renderCard(item, false))}
                                           </ul>`
-                                        : html`<p class="kcol-empty muted">${strings.columnEmpty}</p>`
+                                        : status === 'done' && doneLoading
+                                          ? html`<p class="kcol-empty loading-pill muted" role="status">
+                                              <span class="sync-dot"></span>${strings.loadingDone}
+                                            </p>`
+                                          : html`<p class="kcol-empty muted">${strings.columnEmpty}</p>`
                                     }
                                   </div>`
                                 })}

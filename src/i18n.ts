@@ -223,6 +223,9 @@ const en = {
       `"${reply}" sent to ${bot}. Item ${number} moves to ${group}.`,
     chatNotOpened: 'The chat could not be opened',
     refresh: 'Refresh',
+    refreshing: 'Refreshing…',
+    loadingDone: 'Loading recent done…',
+    doneLoadingPill: (days: number) => `Done (${days}d) …`,
     readFailed: 'The items could not be read.',
     reading: 'Reading the items…',
     cannotRead: 'Could not read',
@@ -255,6 +258,7 @@ const en = {
     completedAt: (when: string) => `Done ${when}`,
     health: {
       stripLabel: 'Workspace health',
+      loading: 'Checking workspaces…',
       working: (count: number) => `${count} working`,
       idle: (count: number) => `${count} idle worktrees`,
       needsYou: (count: number) => `${count} needs you`,
@@ -480,6 +484,9 @@ const zh: Strings = {
     quickSent: (reply, bot, number, group) => `已回复「${reply}」给 ${bot}，事项 #${number} 移至「${group}」。`,
     chatNotOpened: '未能打开该对话',
     refresh: '刷新',
+    refreshing: '正在刷新…',
+    loadingDone: '正在加载近期已完成…',
+    doneLoadingPill: (days) => `已完成 (${days}天) …`,
     readFailed: '读取事项失败。',
     reading: '正在读取事项…',
     cannotRead: '读取失败',
@@ -512,6 +519,7 @@ const zh: Strings = {
     completedAt: (when) => `完成于 ${when}`,
     health: {
       stripLabel: '工作区健康状态',
+      loading: '正在检测工作区…',
       working: (count) => `${count} 运行中`,
       idle: (count) => `${count} 空闲工作树`,
       needsYou: (count) => `${count} 待处理`,
@@ -738,6 +746,9 @@ const fr: Strings = {
     quickSent: (reply, bot, number, group) => `« ${reply} » envoyé à ${bot}. La carte ${number} passe ${group}.`,
     chatNotOpened: "Le chat n'a pas pu être ouvert",
     refresh: 'Rafraîchir',
+    refreshing: 'Actualisation…',
+    loadingDone: 'Chargement des terminées…',
+    doneLoadingPill: (days) => `Terminées (${days} j) …`,
     readFailed: "Les cartes n'ont pas pu être lues.",
     reading: 'Lecture des cartes…',
     cannotRead: 'Lecture impossible',
@@ -767,7 +778,11 @@ const fr: Strings = {
       swimlanes: 'Couloirs'
     },
     columnEmpty: 'Aucune carte',
-    completedAt: (when) => `Terminée ${when}`
+    completedAt: (when) => `Terminée ${when}`,
+    health: {
+      ...en.panel.health,
+      loading: 'Vérification des espaces…'
+    }
   }
 }
 
@@ -940,6 +955,9 @@ const ko: Strings = {
       `${bot}에게 「${reply}」 답변을 보냈습니다. ${number}번 항목이 「${group}」 상태로 이동합니다.`,
     chatNotOpened: '채팅을 열지 못했습니다.',
     refresh: '새로 고침',
+    refreshing: '새로 고치는 중…',
+    loadingDone: '최근 완료 불러오는 중…',
+    doneLoadingPill: (days) => `완료 (${days}일) …`,
     readFailed: '항목을 읽지 못했습니다.',
     reading: '항목을 읽는 중…',
     cannotRead: '읽기 실패',
@@ -969,7 +987,11 @@ const ko: Strings = {
       swimlanes: '스윔레인'
     },
     columnEmpty: '항목 없음',
-    completedAt: (when) => `${when} 완료`
+    completedAt: (when) => `${when} 완료`,
+    health: {
+      ...en.panel.health,
+      loading: '작업공간 확인 중…'
+    }
   }
 }
 

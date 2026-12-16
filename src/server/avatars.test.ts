@@ -98,3 +98,19 @@ test('a Windows computer whose installs hold no drawings gets no avatar and no e
   const dirs = appAssetDirs({ platform: 'win32', env: {}, execPath: 'C:\\Nowhere\\Orca.exe' })
   assert.deepEqual(await botAvatars(['Cofounder'], dir, dirs), {})
 })
+
+test('skips oversized uploaded avatars so IPC payloads never exceed size limits', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bots-'))
+  await mkdir(join(dir, 'tiny'))
+  await writeFile(join(dir, 'tiny', 'bot.json'), '{"name":"Tiny Bot","avatar":"upload:tiny"}')
+  await writeFile(join(dir, 'tiny', 'avatar.png'), Buffer.alloc(1024, 0x42))
+  await mkdir(join(dir, 'giant'))
+  await writeFile(join(dir, 'giant', 'bot.json'), '{"name":"Giant Bot","avatar":"upload:giant"}')
+  await writeFile(join(dir, 'giant', 'avatar.png'), Buffer.alloc(450_000, 0x43))
+
+  const missing = join(tmpdir(), 'no-such-orca-assets')
+  const avatars = await botAvatars(['Tiny Bot', 'Giant Bot'], dir, [missing])
+  assert.deepEqual(Object.keys(avatars), ['Tiny Bot'])
+  assert.ok(avatars['Tiny Bot']!.startsWith('data:image/png;base64,'))
+  assert.equal(avatars['Giant Bot'], undefined)
+})

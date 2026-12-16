@@ -122,9 +122,24 @@ export type WorkspaceHealth = {
   error: string | null
 }
 
+/** Lightweight response payload for recent Done items fetched separately from `board.load`. */
+export type DonePayload = {
+  doneItems: BotItem[]
+  doneWindowDays: number
+  loadedAt: number
+  loading?: boolean
+  truncated?: boolean
+}
+
+/** Lightweight response payload for Workspace & Worker health fetched separately from `board.load`. */
+export type HealthPayload = {
+  health: WorkspaceHealth
+  loading?: boolean
+}
+
 export type Board = {
   items: BotItem[]
-  /** Recently completed items within `doneWindowDays`, newest closed first. */
+  /** Recently completed items within `doneWindowDays`, newest closed first (merged in UI from `board.done`). */
   doneItems?: BotItem[]
   /** Active Done-window length in days (0 means Done fetching is disabled). */
   doneWindowDays?: number
@@ -135,22 +150,30 @@ export type Board = {
   allBots?: string[]
   /** The bot groups on this computer, in the sidebar's order. */
   groups: BotGroup[]
-  /** Each bot's mascot as Orca draws it, a data URL keyed by bot name; a bot without one is left out. */
+  /** Each bot's mascot as Orca draws it, a data URL keyed by bot name; oversized/missing ones are left out. */
   avatars: Record<string, string>
   /** Items this panel set aside, which it can bring back; one set aside in Orca is only shown. */
   snoozedHere: number[]
   /** The paired Orca server each bot of another computer lives on, by bot name; this computer's bots are left out. */
   servers?: Record<string, string>
-  /** Real-time active worker and idle worktree health metrics. */
+  /** Real-time active worker and idle worktree health metrics (merged in UI from `board.health`). */
   health?: WorkspaceHealth
+  /** True when served immediately from cached snapshot while a background refresh runs. */
+  fromCache?: boolean
+  /** True while Phase A open-item refresh is currently in flight. */
+  refreshing?: boolean
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Every open item (plus recent Done items and workspace health) read through the `orca` CLI. */
+    /** Fast lean open items + metadata read through the `orca` CLI (instant from cache when available). */
     'board.load': { output: Board }
-    /** Forces a fresh read bypassing the worker freshness cache. */
+    /** Forces a fresh Phase A open-item read (and triggers background Done + Health refresh). */
     'board.refresh': { output: Board }
+    /** Recent completed items within `doneWindowDays`, cached and fetched off the `board.load` critical path. */
+    'board.done': { input: { force?: boolean } | undefined; output: DonePayload }
+    /** Workspace & active worker health from `orca worktree ps`, cached and fetched off `board.load`. */
+    'board.health': { input: { force?: boolean } | undefined; output: HealthPayload }
     /** One item's full content, as `orca bot item show` gives it. */
     'item.show': { input: { number: number; bot?: string }; output: ItemDetail }
     /** Shows the bot's workspace holding this chat, where the person answers. */
@@ -172,7 +195,11 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'item.focus': FocusRequest
-    /** What the bots show changed since the panel last heard. */
+    /** Lean open board changed since the panel last heard. */
     'board.changed': Board
+    /** Recent Done items finished loading or changed in background Phase B. */
+    'board.done.changed': DonePayload
+    /** Workspace & worker health finished loading or changed in background Phase B. */
+    'board.health.changed': HealthPayload
   }
 }
