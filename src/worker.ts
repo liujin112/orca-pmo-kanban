@@ -1,11 +1,20 @@
-// The plugin's worker: reads every bot's open items through the `orca` CLI, since no host method
-// lists them, and keeps reading them while Orca runs, to count what waits on you in the status bar
-// and notify what newly does. It answers, changes and closes nothing; it stores only the snoozes.
+// The plugin's worker: reads every bot's open items (and optional recent Done window + worktree
+// health) through the `orca` CLI, keeps reading them while Orca runs to count what waits on you
+// in the status bar and notify new arrivals, and relays owner replies cleanly back to bots.
 import type { OrcaWorkerApi } from 'orca/worker'
-import { isSnoozed, toBotItem } from './items.ts'
+import {
+  compareDoneItems,
+  DEFAULT_DONE_WINDOW_DAYS,
+  isSnoozed,
+  normalizeDoneWindowDays,
+  toBotItem,
+  toDoneBotItem,
+  type RawItem
+} from './items.ts'
 import { toItemDetail } from './detail.ts'
+import { emptyHealth, parseWorktreeHealth, type RawWorktreePs } from './health.ts'
 import { resolveLanguage, setLanguage, t } from './i18n.ts'
-import type { Board, BotGroup, BotItem, ItemDetail } from './protocol.ts'
+import type { Board, BotGroup, BotItem, ItemDetail, WorkspaceHealth } from './protocol.ts'
 import { botAvatars } from './server/avatars.ts'
 import { run } from './server/exec.ts'
 import { storedGroups, type StoredGroup } from './server/groups.ts'
@@ -14,9 +23,12 @@ import { orcaCommand } from './server/orca-cli.ts'
 /** Pages of 100, the CLI's maximum; a bot past this many open items is cut short. */
 const PAGE = 100
 const MAX_PAGES = 5
+/** Single bounded page for Done items so polling stays lightweight and fast. */
+const DONE_LIMIT = 50
 const PARALLEL = 3
+const DAY_MS = 86_400_000
 
-type Runner = (args: string[]) => Promise<string>
+export type Runner = (args: string[]) => Promise<string>
 
 // where the CLI is does not change while Orca runs: looked up once, on the first call
 let orcaPath: string | undefined
@@ -45,8 +57,7 @@ type BotRef = { id: string; name: string; environment: Environment }
 /**
  * Every bot `orca bot list` names, with its id and the server it lives on: groups name their
  * members by id, the CLI by name. On a computer paired to another Orca, the list also holds that
- * server's bots, each with `server: { name, on }`; their items are read on that server, since this
- * computer's Orca has no bot by that name.
+ * server's bots, each with `server: { name, on }`.
  */
 async function botRefs(runner: Runner): Promise<BotRef[]> {
   const { bots } = await cli<{ bots?: { id?: unknown; name?: unknown; server?: { on?: unknown } | null }[] }>(runner, [
@@ -80,7 +91,6 @@ export function withGroups(
   groups: readonly StoredGroup[],
   shown: readonly BotGroup[]
 ): BotItem[] {
-  // a group the panel cannot name ties no row to it: the row and its Open chat then agree
   const named = new Set(shown.map((group) => group.id))
   const roomOf = new Map(
     groups
@@ -96,7 +106,8 @@ export function withGroups(
 async function openItems(
   runner: Runner,
   bot: string,
-  environment: Environment = null
+  environment: Environment = null,
+  now = Date.now()
 ): Promise<{ items: BotItem[]; cut: boolean }> {
   const items: BotItem[] = []
   let cursor: string | null = null
@@ -105,7 +116,7 @@ async function openItems(
     if (cursor) args.push('--cursor', cursor)
     const result = await cli<{ items?: unknown[]; nextCursor?: unknown }>(runner, onServer(args, environment))
     for (const raw of result.items ?? []) {
-      const item = toBotItem(bot, raw as Parameters<typeof toBotItem>[1])
+      const item = toBotItem(bot, raw as RawItem, now)
       if (item) items.push(item)
     }
     cursor = typeof result.nextCursor === 'string' ? result.nextCursor : null
@@ -114,43 +125,154 @@ async function openItems(
   return { items, cut: cursor !== null }
 }
 
+/**
+ * Fetches at most ONE bounded page (`--limit 50`) of recently completed items for a bot, keeping
+ * only items closed/updated inside the configured Done window. Never throws so a Done fetch glitch
+ * never breaks open items.
+ */
+export async function recentDoneItems(
+  runner: Runner,
+  bot: string,
+  cutoffMs: number,
+  environment: Environment = null,
+  now = Date.now()
+): Promise<BotItem[]> {
+  try {
+    const args = ['bot', 'item', 'list', '--bot', bot, '--status', 'done', '--limit', String(DONE_LIMIT)]
+    const result = await cli<{ items?: unknown[] }>(runner, onServer(args, environment))
+    const done: BotItem[] = []
+    for (const raw of result.items ?? []) {
+      const item = toDoneBotItem(bot, raw as RawItem, cutoffMs, now)
+      if (item) done.push(item)
+    }
+    return done
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Collects lightweight active-worker and idle-worktree health from `orca worktree ps --since 24h --json`
+ * (and any paired server environments not already covered by `hostScope`). Failures never throw.
+ */
+export async function loadWorkspaceHealth(
+  runner: Runner,
+  environments: readonly string[] = [],
+  needsYouCount = 0,
+  now = Date.now()
+): Promise<WorkspaceHealth> {
+  const payloads: { environment: Environment; result: RawWorktreePs }[] = []
+  let primaryError: string | null = null
+  const coveredHosts = new Set<string>()
+
+  try {
+    const local = await cli<RawWorktreePs>(runner, ['worktree', 'ps', '--since', '24h', '--limit', '100'])
+    payloads.push({ environment: null, result: local })
+    if (Array.isArray(local.hostScope?.hostIds)) {
+      for (const host of local.hostScope.hostIds) {
+        if (typeof host === 'string' && host.trim()) coveredHosts.add(host.trim())
+      }
+    }
+  } catch (err) {
+    primaryError = err instanceof Error ? err.message : String(err)
+  }
+
+  const extraEnvs = [...new Set(environments.filter((env) => env && !coveredHosts.has(env)))]
+  if (extraEnvs.length) {
+    const extraResults = await Promise.all(
+      extraEnvs.map(async (env) => {
+        try {
+          const result = await cli<RawWorktreePs>(
+            runner,
+            onServer(['worktree', 'ps', '--since', '24h', '--limit', '50'], env)
+          )
+          return { environment: env as Environment, result }
+        } catch {
+          return null
+        }
+      })
+    )
+    for (const entry of extraResults) {
+      if (entry) payloads.push(entry)
+    }
+  }
+
+  if (!payloads.length) return emptyHealth(needsYouCount, now, primaryError)
+  return parseWorktreeHealth(payloads, needsYouCount, now, null)
+}
+
+export type LoadBoardOptions = {
+  doneWindowDays?: number
+  includeHealth?: boolean
+  now?: number
+}
+
 export async function loadBoard(
   runner: Runner = orcaCli,
   avatars: (names: string[]) => Promise<Board['avatars']> = botAvatars,
-  groups: () => Promise<StoredGroup[]> = storedGroups
+  groups: () => Promise<StoredGroup[]> = storedGroups,
+  options: LoadBoardOptions = {}
 ): Promise<Board> {
+  const now = options.now ?? Date.now()
+  const doneWindowDays = normalizeDoneWindowDays(options.doneWindowDays, 0)
   const bots = await botRefs(runner)
   const byId = new Map(bots.map((bot) => [bot.id, bot.name] as const))
   const names = bots.map((bot) => bot.name)
   const servers: Record<string, string> = {}
   for (const bot of bots) if (bot.environment) servers[bot.name] = bot.environment
+
   const items: BotItem[] = []
+  const doneItems: BotItem[] = []
   const failures: Board['failures'] = []
+  const cutoffMs = doneWindowDays > 0 ? now - doneWindowDays * DAY_MS : 0
+
   for (let at = 0; at < bots.length; at += PARALLEL) {
     await Promise.all(
-      bots.slice(at, at + PARALLEL).map(({ name: bot, environment }) =>
-        openItems(runner, bot, environment).then(
-          (found) => {
-            items.push(...found.items)
-            if (found.cut) failures.push({ bot, reason: t().cutAt(PAGE * MAX_PAGES) })
-          },
-          (error: unknown) =>
-            void failures.push({ bot, reason: error instanceof Error ? error.message : String(error) })
-        )
-      )
+      bots.slice(at, at + PARALLEL).map(async ({ name: bot, environment }) => {
+        try {
+          const found = await openItems(runner, bot, environment, now)
+          items.push(...found.items)
+          if (found.cut) failures.push({ bot, reason: t().cutAt(PAGE * MAX_PAGES) })
+          if (doneWindowDays > 0) {
+            const recent = await recentDoneItems(runner, bot, cutoffMs, environment, now)
+            doneItems.push(...recent)
+          }
+        } catch (error) {
+          failures.push({ bot, reason: error instanceof Error ? error.message : String(error) })
+        }
+      })
     )
   }
+
+  doneItems.sort(compareDoneItems)
+
   const stored = await groups().catch(() => [])
   const shown = boardGroups(stored, byId)
-  return {
-    items: withGroups(items, stored, shown),
+  const openWithGroups = withGroups(items, stored, shown)
+  const doneWithGroups = withGroups(doneItems, stored, shown)
+  const needsCount = openWithGroups.filter((item) => item.status === 'needs_you' && !isSnoozed(item, now)).length
+
+  const [resolvedAvatars, health] = await Promise.all([
+    avatars(names).catch(() => ({})),
+    options.includeHealth
+      ? loadWorkspaceHealth(runner, Object.values(servers), needsCount, now)
+      : Promise.resolve(undefined)
+  ])
+
+  const board: Board = {
+    items: openWithGroups,
+    doneItems: doneWithGroups,
+    doneWindowDays,
     failures,
-    loadedAt: Date.now(),
+    loadedAt: now,
+    allBots: names,
     groups: shown,
-    avatars: await avatars(names).catch(() => ({})),
+    avatars: resolvedAvatars,
     snoozedHere: [],
     servers
   }
+  if (health) board.health = health
+  return board
 }
 
 /**
@@ -162,9 +284,10 @@ export function environmentOf(
   key: { bot?: string | null; number?: number; chatId?: string }
 ): Environment {
   const servers = board?.servers ?? {}
+  const allItems = [...(board?.items ?? []), ...(board?.doneItems ?? [])]
   const bot =
     key.bot ??
-    board?.items.find((item) =>
+    allItems.find((item) =>
       key.number !== undefined ? item.number === key.number : key.chatId !== undefined && item.chatId === key.chatId
     )?.bot
   return bot ? (servers[bot] ?? null) : null
@@ -187,8 +310,7 @@ export function answerBody(number: number, title: string, answers: readonly Answ
 }
 
 /**
- * Sends the person's answer into the chat that owns the item, as Orca's mail between bots does: no
- * host or CLI call answers a question as the owner, so the bot reads it as a message and goes on.
+ * Sends the person's answer into the chat that owns the item, as Orca's mail between bots does.
  * The item is read again first, so an answer never lands on a question already settled.
  */
 export async function answerItem(
@@ -210,7 +332,6 @@ export async function answerItem(
   const question = typeof item.question?.eventId === 'string' ? item.question.eventId : ''
   if (question && question === alreadyAnswered) return { sent: false, reason: t().alreadyAnswered(bot) }
   const title = typeof item.title === 'string' ? item.title : ''
-  // on a paired server the item and its bot live there: the mail is sent there, as by a bot of it
   await cli(
     runner,
     onServer(
@@ -218,7 +339,7 @@ export async function answerItem(
         'orchestration',
         'send',
         '--from',
-        'plugin:bot-inbox',
+        'plugin:pmo-kanban',
         '--to',
         `bot:${bot}`,
         '--type',
@@ -258,8 +379,7 @@ export async function localWorkspaceId(workspaceId: string, list?: ListWorkspace
 
 /**
  * The chat's workspace shown in Orca, where the person answers: a group's home for a chat of its
- * room, where Orca opens the room, else the workspace `orca agent list` names for the chat. A chat
- * of a bot on a paired server is listed by that server (`--environment`), and opened here.
+ * room, where Orca opens the room, else the workspace `orca agent list` names for the chat.
  */
 export async function openChat(
   runner: Runner,
@@ -270,7 +390,6 @@ export async function openChat(
   list?: ListWorkspaces
 ): Promise<{ opened: boolean; reason?: string }> {
   const home = groups.find((group) => group.sessionIds.includes(chatId))?.workspaceId
-  // a group whose home is gone falls back to the chat's own workspace, if Orca still lists it
   if (
     home &&
     (await open(home).then(
@@ -341,12 +460,11 @@ export function attentionLine(
   tooltip: string
 } {
   const bots = new Set(waiting.map((item) => item.bot)).size
-  // a bot that could not be read may hold more: the count says it is a floor
   const partial = unread.length ? '+' : ''
   const missing = unread.length ? `\n${t().unreadable(unread)}` : ''
-  if (!waiting.length) return { text: `Bots 0${partial}`, tone: 'neutral', tooltip: t().tooltipNothing(missing) }
+  if (!waiting.length) return { text: `PMO 0${partial}`, tone: 'neutral', tooltip: t().tooltipNothing(missing) }
   return {
-    text: `Bots ${waiting.length}${partial}`,
+    text: `PMO ${waiting.length}${partial}`,
     tone: 'warning',
     tooltip: t().tooltipWaiting(t().needYou(waiting.length), bots > 1 ? t().acrossBots(bots) : '', missing)
   }
@@ -354,7 +472,7 @@ export function attentionLine(
 
 /** The status bar item when no read succeeds: it says so instead of keeping a count it cannot vouch for. */
 export const failedLine = (reason: string) => ({
-  text: 'Bots !',
+  text: 'PMO !',
   tone: 'neutral' as const,
   tooltip: t().tooltipFailed(reason)
 })
@@ -387,33 +505,50 @@ export function notificationOf(items: readonly BotItem[]): { title: string; body
 }
 
 /** What a read changed, without the time it was made: a panel hears of a change, not of every read. */
-const fingerprint = (board: Board) => JSON.stringify([board.items, board.failures, board.snoozedHere, board.groups])
+const fingerprint = (board: Board) =>
+  JSON.stringify([
+    board.items,
+    board.doneItems ?? [],
+    board.doneWindowDays ?? 0,
+    board.failures,
+    board.snoozedHere,
+    board.groups,
+    board.allBots ?? [],
+    board.health
+      ? {
+          activeWorkers: board.health.activeWorkers,
+          idleWorktrees: board.health.idleWorktrees,
+          needsYouCount: board.health.needsYouCount,
+          workers: board.health.workers,
+          idleList: board.health.idleList,
+          error: board.health.error
+        }
+      : null
+  ])
 
 /** Shows this plugin's panel: no host method does, so the CLI opens it by the key Orca gave the plugin. */
 async function openPanel(runner: Runner): Promise<void> {
   const { plugins } = await cli<{ plugins?: { pluginKey?: unknown }[] }>(runner, ['plugin', 'list'])
-  const key = plugins?.map((plugin) => plugin.pluginKey).find((k) => typeof k === 'string' && k.endsWith('.bot-inbox'))
-  if (typeof key === 'string') await runner(['plugin', 'open', key, '--panel', 'bot-inbox', '--json'])
+  const key = plugins?.map((plugin) => plugin.pluginKey).find((k) => typeof k === 'string' && k.endsWith('.pmo-kanban'))
+  if (typeof key === 'string') await runner(['plugin', 'open', key, '--panel', 'pmo-kanban', '--json'])
 }
 
 const POLL_MS = 45_000
 /** An agent's status moves in bursts: one read once the burst settles. */
 const SETTLE_MS = 3_000
 const FRESH_MS = 15_000
-const SNOOZES_KEY = 'snoozes'
-const ANSWERS_KEY = 'answers'
-const STATUS_ITEM = 'needs-you'
+const SNOOZES_KEY = 'pmo:snoozes'
+const ANSWERS_KEY = 'pmo:answers'
+const STATUS_ITEM = 'pmo-needs-you'
 
 export default function activate(orca: OrcaWorkerApi): void {
   let latest: Board | null = null
-  // as the CLI read it: a snooze removed must not keep the date it put on the item
   let latestRead: Board | null = null
   let shown = ''
   let known: Map<number, string> | null = null
-  // two panels, the timer, or a timed-out request retried, share the read already running
   let inFlight: Promise<Board> | null = null
-  // as the last read found them: where a group's room opens is never sent to the panel
   let groups: StoredGroup[] = []
+  let doneWindowDays = DEFAULT_DONE_WINDOW_DAYS
 
   async function answered(): Promise<Answered> {
     const stored = await orca.storage.get(ANSWERS_KEY).catch(() => null)
@@ -425,13 +560,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     return stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Snoozes) : {}
   }
 
-  /** Applies the snoozes, updates the count, notifies what is new, and tells the panels of a change. */
+  /** Applies snoozes & pending answers, syncs health counts, updates status bar, notifies, and broadcasts. */
   async function publish(raw: Board): Promise<Board> {
     const now = Date.now()
     latestRead = raw
-    const board = withAnswers(withSnoozes(raw, await snoozes(), now), await answered())
+    const applied = withAnswers(withSnoozes(raw, await snoozes(), now), await answered())
+    const waiting = waitingOnYou(applied, now)
+    const board: Board = applied.health
+      ? { ...applied, health: { ...applied.health, needsYouCount: waiting.length } }
+      : applied
     latest = board
-    const waiting = waitingOnYou(board, now)
     const unread = board.failures.map((failure) => failure.bot)
     await orca.host
       .call('statusBar.update', { id: STATUS_ITEM, ...attentionLine(waiting, unread) })
@@ -448,12 +586,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function read(): Promise<Board> {
-    // a read of the groups that fails keeps the last ones, so a moment's lock does not clear the filter
-    inFlight ??= loadBoard(orcaCli, botAvatars, () =>
-      storedGroups().then(
-        (found) => (groups = found),
-        () => groups
-      )
+    inFlight ??= loadBoard(
+      orcaCli,
+      botAvatars,
+      () =>
+        storedGroups().then(
+          (found) => (groups = found),
+          () => groups
+        ),
+      { doneWindowDays, includeHealth: true }
     )
       .then(publish)
       .finally(() => {
@@ -462,7 +603,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     return inFlight
   }
 
-  // which server an item or chat lives on comes from the last read: a worker started fresh reads first
   const where = async (key: Parameters<typeof environmentOf>[1]) =>
     environmentOf(latestRead ?? (await read().catch(() => null)), key)
 
@@ -471,15 +611,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.log(`read failed: ${reason}`)
     void orca.host.call('statusBar.update', { id: STATUS_ITEM, ...failedLine(reason) }).catch(() => undefined)
   }
-  // the Language setting picks the strings the worker writes (deadlines, status bar, notifications,
-  // answers to bots): read it before the first read, and read the bots again when it changes
-  const applyLanguage = async () =>
-    setLanguage(resolveLanguage(await orca.settings.get('language').catch(() => undefined)))
-  void applyLanguage()
+
+  const applySettings = async () => {
+    const lang = await orca.settings.get('language').catch(() => undefined)
+    setLanguage(resolveLanguage(lang))
+    const rawDays = await orca.settings.get('doneWindowDays').catch(() => undefined)
+    doneWindowDays = normalizeDoneWindowDays(rawDays, DEFAULT_DONE_WINDOW_DAYS)
+  }
+
+  void applySettings()
     .then(() => read())
     .catch(log)
   orca.settings.onDidChange(() => {
-    void applyLanguage()
+    void applySettings()
       .then(() => read())
       .catch(log)
   })
@@ -490,8 +634,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     settle = setTimeout(() => void read().catch(log), SETTLE_MS)
   })
 
-  orca.commands.register('bot-inbox.open', () => openPanel(orcaCli))
+  orca.commands.register('pmo-kanban.open', () => openPanel(orcaCli))
+  orca.commands.register('pmo-kanban.refresh', async () => {
+    await read()
+    return 'Refreshed PMO Kanban board.'
+  })
   orca.panels.handle('board.load', () => (latest && Date.now() - latest.loadedAt < FRESH_MS ? latest : read()))
+  orca.panels.handle('board.refresh', () => read())
   orca.panels.handle('item.answer', async ({ number, answers, bot }) => {
     const sent = await answered()
     const result = await answerItem(
@@ -502,24 +651,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       await where({ bot, number })
     )
     if (result.sent && result.question) {
-      // only what still matches an open question is kept, so the store never grows
       const open = new Map((latestRead?.items ?? []).map((item) => [String(item.number), item.questionId]))
       const kept = Object.fromEntries(Object.entries(sent).filter(([key, entry]) => open.get(key) === entry.question))
       kept[String(number)] = { question: result.question, at: Date.now() }
       await orca.storage.set(ANSWERS_KEY, kept)
       if (latestRead) await publish(latestRead)
     }
-    // the bot picks it up within seconds: read again soon so the card leaves Needs you
     if (result.sent) setTimeout(() => void read().catch(log), SETTLE_MS)
     return result
   })
   orca.panels.handle('item.snooze', async ({ number, until }) => {
     const now = Date.now()
-    // ended snoozes are dropped as the next one is written, so the store never grows
     const kept = Object.fromEntries(Object.entries(await snoozes()).filter(([, end]) => end > now))
     if (until === null || until <= now) {
       delete kept[String(number)]
-      // brought back by hand, it is no news: only a snooze reaching its day notifies
       known?.set(number, latestRead?.items.find((item) => item.number === number)?.bot ?? '')
     } else kept[String(number)] = until
     await orca.storage.set(SNOOZES_KEY, kept)
@@ -536,6 +681,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       async () => (await orca.host.call('workspace.list', undefined)).workspaces
     )
   )
+  orca.panels.handle('workspace.open', async ({ workspaceId, host }) => {
+    try {
+      const target = host
+        ? await localWorkspaceId(
+            workspaceId,
+            async () => (await orca.host.call('workspace.list', undefined)).workspaces
+          )
+        : workspaceId
+      await orca.host.call('workspace.open', { workspaceId: target })
+      return { opened: true }
+    } catch (error) {
+      return { opened: false, reason: error instanceof Error ? error.message : String(error) }
+    }
+  })
   orca.panels.handle('item.focus', (request) => {
     orca.panels.post('item.focus', { number: request.number, open: request.open ?? [], unfold: request.unfold })
     return { posted: true }

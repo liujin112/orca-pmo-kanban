@@ -1,7 +1,9 @@
-// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-export type ItemStatus = 'needs_you' | 'in_progress' | 'waiting' | 'planned'
+// The panel / custom-editor <-> worker contract, declared once so worker and UI surfaces share it.
+export type OpenItemStatus = 'needs_you' | 'in_progress' | 'waiting' | 'planned'
+export type ItemStatus = OpenItemStatus | 'done'
+export type ViewMode = 'inbox' | 'kanban' | 'swimlanes'
 
-/** One open item of one bot, reduced to what the item itself already shows. */
+/** One bot item (open, or recently completed when fetched for the Done window). */
 export type BotItem = {
   bot: string
   number: number
@@ -20,6 +22,8 @@ export type BotItem = {
   createdAt: number
   /** The chat the item belongs to, whose workspace a press opens. */
   chatId: string | null
+  /** Optional chat title, used for swimlane fallback keyword matching. */
+  chatTitle?: string | null
   /** The bot group whose room the item was raised in, by id; null for one of the bot's own chats. */
   groupId: string | null
   /** The first deadline the title, question or waits-on note names, or null. */
@@ -28,6 +32,10 @@ export type BotItem = {
   prs: LinkedPr[]
   /** Set aside until then, in Orca or in this panel; null when it is not. */
   snoozedUntil: number | null
+  /** When the item was last updated, when reported by the CLI. */
+  updatedAt?: number | null
+  /** When a completed item was closed, when reported by the CLI. */
+  closedAt?: number | null
 }
 
 /** A pull request linked to an item; Orca fills its state when it has checked it, else only the ref. */
@@ -41,11 +49,11 @@ export type LinkedPr = {
 }
 
 export type Deadline = {
-  /** As the row shows it, in the panel's language: `Dec 1`, `Friday`, or `Le 27/11`, `Vendredi`. */
+  /** As the row shows it, in the panel's language: `Dec 1`, `Friday`, `12月1日`, or `Le 27/11`. */
   label: string
-  /** The day it names, or null for a word such as "échéance" that names none. */
+  /** The day it names, or null for a word that names none. */
   at: number | null
-  /** Announced as a deadline ("avant le 20/11") and already past. */
+  /** Announced as a deadline and already past. */
   overdue: boolean
 }
 
@@ -68,11 +76,63 @@ export type ItemDetail = {
 /** A bot group, as Orca's Bots sidebar lists it: its name and its members, by bot name, in order. */
 export type BotGroup = { id: string; name: string; members: string[] }
 
+/** User-configured workstream swimlane mapping bots (and optional fallback keywords) to a lane. */
+export type SwimlaneConfig = {
+  id: string
+  name: string
+  color?: string
+  bots: string[]
+  keywords?: string[]
+}
+
+/** One live working agent observed via `orca worktree ps`. */
+export type ActiveWorker = {
+  id: string
+  worktreeId: string
+  repo: string
+  branch: string | null
+  name: string
+  agent: string | null
+  bot: string | null
+  task: string | null
+  host: string | null
+  startedAt: number | null
+}
+
+/** One non-bot-home worktree with no live working agent, observed via `orca worktree ps`. */
+export type IdleWorktree = {
+  worktreeId: string
+  repo: string
+  branch: string | null
+  name: string
+  path: string | null
+  host: string | null
+  bot: string | null
+  lastActivityAt: number | null
+}
+
+/** Concise workspace and worker health snapshot attached to the board. */
+export type WorkspaceHealth = {
+  activeWorkers: number
+  idleWorktrees: number
+  needsYouCount: number
+  workers: ActiveWorker[]
+  idleList: IdleWorktree[]
+  loadedAt: number
+  error: string | null
+}
+
 export type Board = {
   items: BotItem[]
+  /** Recently completed items within `doneWindowDays`, newest closed first. */
+  doneItems?: BotItem[]
+  /** Active Done-window length in days (0 means Done fetching is disabled). */
+  doneWindowDays?: number
   /** Bots whose items could not be read, with why. */
   failures: { bot: string; reason: string }[]
   loadedAt: number
+  /** Every discovered bot name, including bots with zero open items. */
+  allBots?: string[]
   /** The bot groups on this computer, in the sidebar's order. */
   groups: BotGroup[]
   /** Each bot's mascot as Orca draws it, a data URL keyed by bot name; a bot without one is left out. */
@@ -81,16 +141,25 @@ export type Board = {
   snoozedHere: number[]
   /** The paired Orca server each bot of another computer lives on, by bot name; this computer's bots are left out. */
   servers?: Record<string, string>
+  /** Real-time active worker and idle worktree health metrics. */
+  health?: WorkspaceHealth
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Every open item of every bot on this computer, read through the `orca` CLI. */
+    /** Every open item (plus recent Done items and workspace health) read through the `orca` CLI. */
     'board.load': { output: Board }
+    /** Forces a fresh read bypassing the worker freshness cache. */
+    'board.refresh': { output: Board }
     /** One item's full content, as `orca bot item show` gives it. */
     'item.show': { input: { number: number; bot?: string }; output: ItemDetail }
     /** Shows the bot's workspace holding this chat, where the person answers. */
     'chat.open': { input: { chatId: string; bot?: string }; output: { opened: boolean; reason?: string } }
+    /** Opens a workspace/worktree by id from the health drawer. */
+    'workspace.open': {
+      input: { workspaceId: string; host?: string | null }
+      output: { opened: boolean; reason?: string }
+    }
     /** Unfolds one item in every open panel: what a command or `orca plugin dev request` uses to show it. */
     'item.focus': { input: FocusRequest; output: { posted: boolean } }
     /** Sends the person's answers into the chat that owns the item, once the item still waits on them. */

@@ -1,8 +1,8 @@
-// Every string the plugin shows or sends, in English, French and Korean. The worker and the panel both read
-// it, so it imports nothing: the panel loads modules without an extension, the worker with `.ts`.
+// Every string the plugin shows or sends, in English, Simplified Chinese, French and Korean.
+// The worker and UI surfaces both read it, so it imports no runtime modules.
 import type { ItemStatus } from './protocol'
 
-export type Language = 'en' | 'fr' | 'ko'
+export type Language = 'en' | 'zh' | 'fr' | 'ko'
 
 type Host = {
   document?: unknown
@@ -28,7 +28,7 @@ export function detectLanguage(): Language {
 
 export function localeLanguage(locale: string): Language {
   const tag = locale.toLowerCase().split(/[-_.@]/)[0]
-  return tag === 'ko' || tag === 'fr' ? tag : 'en'
+  return tag === 'zh' || tag === 'ko' || tag === 'fr' ? tag : 'en'
 }
 
 let current: Language = detectLanguage()
@@ -37,7 +37,7 @@ export const language = (): Language => current
 
 /** The language the person picked in the plugin's settings, or the machine's when they left it on auto. */
 export function resolveLanguage(setting: unknown): Language {
-  return setting === 'en' || setting === 'fr' || setting === 'ko' ? setting : detectLanguage()
+  return setting === 'en' || setting === 'zh' || setting === 'fr' || setting === 'ko' ? setting : detectLanguage()
 }
 
 /** Set from the plugin's Language setting, and by tests so they do not depend on the machine. */
@@ -62,8 +62,11 @@ const en = {
     planned: 'Planned',
     done: 'Done',
     canceled: 'Canceled'
-  } as Record<ItemStatus | 'done' | 'canceled', string>,
+  } as Record<ItemStatus | 'canceled', string>,
   snoozedGroup: 'Snoozed',
+  doneWindow: (days: number) => `Done (${days}d)`,
+  doneCount: (count: number, days: number) => `${count} done (${days}d)`,
+  unassignedLane: 'Unassigned',
 
   age: (count: number, unit: 'minute' | 'hour' | 'day') => `${count}${{ minute: 'm', hour: 'h', day: 'd' }[unit]}`,
   shortDate: enShortDate,
@@ -105,7 +108,7 @@ const en = {
   cutAt: (count: number) => `cut off at ${count} items`,
   answerBody: (number: number, title: string, answers: readonly { question: string; reply: string }[]) =>
     [
-      `Answer from your owner to item ${number} "${title}", sent from the Bot Inbox panel.`,
+      `Answer from your owner to item ${number} "${title}", sent from the PMO Kanban panel.`,
       '',
       ...answers.map((answer) =>
         answers.length > 1
@@ -123,9 +126,9 @@ const en = {
   readingYourAnswer: (bot: string, time: string) => `${bot} to read your answer, sent at ${time}`,
   unreadable: (bots: readonly string[]) =>
     bots.length === 1 ? `${bots[0]} unreadable` : `${bots.length} bots unreadable`,
-  tooltipNothing: (missing: string) => `Bot Inbox: nothing needs you${missing}`,
-  tooltipWaiting: (cards: string, bots: string, missing: string) => `Bot Inbox: ${cards}${bots}${missing}`,
-  tooltipFailed: (reason: string) => `Bot Inbox: could not read the bots (${reason})`,
+  tooltipNothing: (missing: string) => `PMO Kanban: nothing needs you${missing}`,
+  tooltipWaiting: (cards: string, bots: string, missing: string) => `PMO Kanban: ${cards}${bots}${missing}`,
+  tooltipFailed: (reason: string) => `PMO Kanban: could not read the bots (${reason})`,
   notifyOne: (bot: string) => `${bot} needs you`,
   notifyMany: (count: number) => `${count} new items need you`,
 
@@ -140,7 +143,7 @@ const en = {
   edited: 'Edited',
 
   panel: {
-    title: 'Bot Inbox',
+    title: 'PMO Kanban',
     filterByBot: 'Filter by bot or group',
     all: 'All',
     botTitle: (bot: string, needsYou: number, open: number) =>
@@ -170,7 +173,8 @@ const en = {
       answered: 'has your answer, not read yet',
       waiting: 'is waiting',
       working: 'is working on it',
-      planned: 'has it planned'
+      planned: 'has it planned',
+      done: 'completed it'
     },
     notSent: 'The answer was not sent',
     send: (reply: string | null) => (reply ? `Send "${reply}"` : 'Send answer'),
@@ -240,11 +244,325 @@ const en = {
       snooze: 'snooze until tomorrow, 9 AM',
       chat: "open the bot's chat",
       help: 'show or hide this help'
+    },
+    views: {
+      switcherLabel: 'Board view',
+      inbox: 'Inbox',
+      kanban: 'Kanban',
+      swimlanes: 'Swimlanes'
+    },
+    columnEmpty: 'No items',
+    completedAt: (when: string) => `Done ${when}`,
+    health: {
+      stripLabel: 'Workspace health',
+      working: (count: number) => `${count} working`,
+      idle: (count: number) => `${count} idle worktrees`,
+      needsYou: (count: number) => `${count} needs you`,
+      activeWorkersTitle: 'Active workers',
+      idleWorktreesTitle: 'Idle worktrees (24h)',
+      noActiveWorkers: 'No active workers right now.',
+      noIdleWorktrees: 'No idle worktrees in the last 24h.',
+      unavailable: (reason: string) => `Worktree health unavailable: ${reason}`,
+      openWorkspace: 'Open workspace',
+      idleSince: (age: string) => `idle ${age}`,
+      runningFor: (age: string) => `running ${age}`
+    },
+    swimlanes: {
+      configure: 'Configure swimlanes',
+      autoNotice: 'Grouping by Orca bot groups. Configure custom workstream swimlanes anytime.',
+      modalTitle: 'Workstream Swimlanes',
+      modalSubtitle:
+        'Group bots and optional fallback keywords into workstreams. Leave empty to group by Orca bot groups automatically.',
+      addLane: 'Add swimlane',
+      emptyLanes: 'No custom swimlanes configured. Currently using Orca bot groups automatically.',
+      laneNamePlaceholder: 'Swimlane name (e.g. Product & UI)',
+      botsLabel: 'Bots',
+      noBotsYet: 'No bots discovered yet. Add a bot name below.',
+      addBotPlaceholder: 'Add bot name…',
+      addBotButton: 'Add',
+      keywordsLabel: 'Fallback keywords (optional, comma-separated)',
+      keywordsPlaceholder: 'e.g. ui, design, checkout',
+      moveUp: 'Move up',
+      moveDown: 'Move down',
+      deleteLane: 'Delete swimlane',
+      exportJson: 'Export JSON',
+      importJson: 'Import JSON',
+      copyJson: 'Copy JSON',
+      saveFile: 'Save file…',
+      copied: 'Copied!',
+      applyImport: 'Apply JSON',
+      importPlaceholder: 'Paste a JSON array of swimlane objects…',
+      importApplied: (count: number) => `Loaded ${count} ${plural(count, 'swimlane', 'swimlanes')}`,
+      resetAuto: 'Reset to auto',
+      cancel: 'Cancel',
+      save: 'Save',
+      close: 'Close',
+      invalidSetting: (reason: string) => `Invalid swimlanesJson setting: ${reason}`,
+      colorLabel: 'Lane color',
+      laneItems: (count: number) => plural(count, '1 item', `${count} items`),
+      needsBadge: (count: number) => `${count} needs you`,
+      activeBadge: (count: number) => `${count} active`,
+      waitingBadge: (count: number) => `${count} waiting`,
+      doneBadge: (count: number) => `${count} done`
     }
   }
 }
 
 export type Strings = typeof en
+
+const zhDate = (at: number, options: Intl.DateTimeFormatOptions) => new Date(at).toLocaleDateString('zh-CN', options)
+const zhShortDate = (at: number) => {
+  const d = new Date(at)
+  return `${d.getMonth() + 1}月${d.getDate()}日`
+}
+const zhDay = (at: number) => zhDate(at, { month: 'numeric', day: 'numeric', weekday: 'short' })
+
+const zh: Strings = {
+  locale: 'zh-CN',
+  status: {
+    needs_you: '待你处理',
+    in_progress: '进行中',
+    waiting: '等待中',
+    planned: '计划中',
+    done: '已完成',
+    canceled: '已取消'
+  },
+  snoozedGroup: '已延后',
+  doneWindow: (days) => `已完成 (${days}天)`,
+  doneCount: (count, days) => `近 ${days} 天完成 ${count} 项`,
+  unassignedLane: '未分组',
+
+  age: (count, unit) => `${count}${{ minute: '分钟', hour: '小时', day: '天' }[unit]}`,
+  shortDate: zhShortDate,
+  dayLabel: zhDay,
+  time: (at) => new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }),
+
+  deadlineOn: (_token, at) => zhShortDate(at),
+  overdueSince: (_token, at) => `已逾期 (${zhShortDate(at)})`,
+  dueToday: '今天',
+  relativeDay: (day) =>
+    typeof day === 'number'
+      ? ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][day]!
+      : { today: '今天', tonight: '今晚', tomorrow: '明天' }[day],
+
+  needYou: (count) => `${count} 项待你处理`,
+  acrossBots: (count) => ` · ${count} 个机器人`,
+  forBot: (bot, text) => `${bot}：${text}`,
+  oldestFor: (age) => `最早一项已等待 ${age}。`,
+  oldestSince: (date) => `最早一项始于 ${date}。`,
+  waitsOn: (note) => `等待：${note}`,
+  more: (hidden) => `展开其余 ${hidden} 项`,
+  pr: {
+    failing: '检查失败',
+    running: '检查中',
+    passed: '检查通过',
+    open: '开启中',
+    draft: '草稿',
+    merged: '已合并',
+    closed: '已关闭'
+  },
+  snooze: {
+    tomorrow: '明天',
+    monday: '下周一',
+    week: '一周后',
+    name: (day) => `延后至 ${zhDate(day, { month: 'long', day: 'numeric', weekday: 'long' })} 上午 9 点`,
+    when: (day) => `${zhDay(day)} 09:00`
+  },
+
+  cutAt: (count) => `最多展示 ${count} 项`,
+  answerBody: (number, title, answers) =>
+    [
+      `来自所有者的回复，针对事项 ${number}「${title}」（由 PMO 看板面板发送）。`,
+      '',
+      ...answers.map((answer) =>
+        answers.length > 1
+          ? `- ${answer.question}\n  回复：${answer.reply}`
+          : `问题：${answer.question}\n回复：${answer.reply}`
+      ),
+      '',
+      `请据此继续推进，并在当前会话中回复或使用 orca bot item comment / set 更新事项 ${number}。`
+    ].join('\n'),
+  answerSubject: (number) => `事项 ${number} 的回复`,
+  pickAnAnswer: '请选择或输入回复内容',
+  noLongerNeedsYou: '该事项已不再等待你的回复',
+  alreadyAnswered: (bot) => `你已经回复过了，${bot} 尚未读取`,
+  chatGone: '该会话在 Orca 中已关闭',
+  readingYourAnswer: (bot, time) => `等待 ${bot} 读取你于 ${time} 发送的回复`,
+  unreadable: (bots) => (bots.length === 1 ? `${bots[0]} 读取失败` : `${bots.length} 个机器人读取失败`),
+  tooltipNothing: (missing) => `PMO 看板：暂无待处理事项${missing}`,
+  tooltipWaiting: (cards, bots, missing) => `PMO 看板：${cards}${bots}${missing}`,
+  tooltipFailed: (reason) => `PMO 看板：无法读取机器人（${reason}）`,
+  notifyOne: (bot) => `${bot} 需要你的回复`,
+  notifyMany: (count) => `${count} 项新事项待你处理`,
+
+  fields: { title: '标题', description: '描述', doneMeans: '完成标准', status: '状态' },
+  movedAfterAnswer: (to) => `回复后流转至「${to}」`,
+  moved: (to) => `流转至「${to}」`,
+  created: '创建了事项',
+  editedFields: (fields) => `更新了：${fields}`,
+  edited: '已更新',
+
+  panel: {
+    title: 'PMO 看板',
+    filterByBot: '按机器人或分组筛选',
+    all: '全部',
+    botTitle: (bot, needsYou, open) => `${bot}：${needsYou ? `${needsYou} 项待处理，` : ''}${open} 项进行中`,
+    botLabel: (bot, needsYou) => `${bot}${needsYou ? `，${needsYou} 项待处理` : ''}`,
+    groupTitle: (group, members, needsYou, open) =>
+      `${group} · ${members.join('、')}\n${needsYou ? `${needsYou} 项待处理，` : ''}${open} 项开放`,
+    groupLabel: (group, members, needsYou) =>
+      `${group}（${members.join('、')}）${needsYou ? `，${needsYou} 项待处理` : ''}`,
+    inGroup: (bot, group) => `${bot} · ${group}`,
+    openGroupChat: (group) => `打开 ${group} 群聊`,
+    linkedPrs: '关联 PR',
+    prsHead: '关联 PR',
+    prsIn: (repo) => `关联 PR · ${repo}`,
+    prNumber: (number) => `PR #${number}`,
+    prNotRead: '尚未同步',
+    morePrs: (count) => `展开其余 ${count} 个 PR`,
+    openPr: (ref, state) => `在 GitHub 打开 ${ref}${state ? `（${state}）` : ''}`,
+    snoozedBringBack: (day) => `已延后至 ${day} · 立即恢复`,
+    snoozedInOrca: (day) => `已在 Orca 中延后至 ${day}`,
+    snoozedUntil: (day) => `延后至 ${day}`,
+    snooze: '延后',
+    snoozeMenu: '延后事项至',
+    waitLine: {
+      needsYou: '等待你的回复',
+      answered: '已收到回复，尚未读取',
+      waiting: '等待中',
+      working: '正在处理',
+      planned: '已排期',
+      done: '已完成'
+    },
+    notSent: '回复未能发送',
+    send: (reply) => (reply ? `发送「${reply}」` : '发送回复'),
+    sending: '发送中…',
+    openChatOf: (bot) => `打开 ${bot} 的对话`,
+    openChat: '打开对话',
+    sentTo: (bot) => `已发送给 ${bot}，机器人将接续处理。`,
+    loadingItem: '正在加载事项详情',
+    unreadableContent: (reason) => `无法读取详情：${reason}`,
+    botAsks: '机器人向你提问',
+    itemStands: '当前进展',
+    suggested: '推荐回复',
+    recommended: '推荐',
+    moreReplies: (count) => `对话中还有 ${count} 个选项`,
+    ownAnswer: '其他：自定义回复',
+    yourAnswer: '你的回复',
+    writeOwn: '自定义回复…',
+    write: '输入你的回复…',
+    freeAnswer: '请在对话中自由回复',
+    moreQuestions: (count) => `对话中还有 ${count} 个问题`,
+    showLess: '收起',
+    readMore: '展开全文',
+    details: '详细说明',
+    history: '动态记录',
+    older: (count) => `查看更早的 ${count} 条`,
+    you: '你',
+    newSince: '上次查看后的新请求',
+    newPrefix: '未读，',
+    prOf: (ref, label) => `${ref}：${label}`,
+    undoTitle: (reply) => `撤回「${reply}」（4 秒内）`,
+    undoLabel: (reply) => `撤回发送 ${reply}`,
+    undo: '撤回',
+    change: '修改',
+    answersLeave: '回复将在几秒后发出',
+    sendNow: '立即发送',
+    sendAgain: '重新发送',
+    answeredMark: '（已回复）',
+    answerLeaves: (reply) => `「${reply}」将在几秒后发送`,
+    sendingNow: '正在发送',
+    sentShort: (bot) => `已发给 ${bot}`,
+    replyTip: (reply, bot) => `快捷回复「${reply}」给 ${bot}`,
+    replyLabel: (reply, bot) => `回复 ${reply} 给 ${bot}`,
+    snoozeTomorrowKey: '延后至明天 09:00 (R)',
+    snoozeTomorrow: '延后至明天 09:00',
+    quickSent: (reply, bot, number, group) => `已回复「${reply}」给 ${bot}，事项 #${number} 移至「${group}」。`,
+    chatNotOpened: '未能打开该对话',
+    refresh: '刷新',
+    readFailed: '读取事项失败。',
+    reading: '正在读取事项…',
+    cannotRead: '读取失败',
+    nothingFor: (bot) => `${bot}：暂无待你处理事项`,
+    nothing: '暂无待你处理事项',
+    unread: (count) => `${count} 项未读`,
+    carryOn: '机器人正在自主推进，需要决策时会汇总到这里。',
+    partial: '部分机器人读取失败',
+    failure: (bot, reason) => `${bot}：${reason}`,
+    refreshFailed: '上次刷新失败',
+    noneFiltered: '当前筛选条件下无事项',
+    pickOther: '试试切换其他机器人或视图。',
+    keysTitle: '键盘快捷键',
+    keys: {
+      move: '切换下一项 / 上一项',
+      send: '一键发送推荐回复',
+      pick: '按数字选择当前问题的回复',
+      fold: '展开 / 收起详情',
+      snooze: '延后至明天 09:00',
+      chat: '打开机器人对话',
+      help: '显示 / 隐藏快捷键说明'
+    },
+    views: {
+      switcherLabel: '看板视图',
+      inbox: '收件箱',
+      kanban: '看板',
+      swimlanes: '泳道'
+    },
+    columnEmpty: '暂无事项',
+    completedAt: (when) => `完成于 ${when}`,
+    health: {
+      stripLabel: '工作区健康状态',
+      working: (count) => `${count} 运行中`,
+      idle: (count) => `${count} 空闲工作树`,
+      needsYou: (count) => `${count} 待处理`,
+      activeWorkersTitle: '运行中的 Agent',
+      idleWorktreesTitle: '空闲工作树（近 24 小时）',
+      noActiveWorkers: '当前没有运行中的 Agent。',
+      noIdleWorktrees: '近 24 小时无空闲工作树。',
+      unavailable: (reason) => `工作树状态暂不可用：${reason}`,
+      openWorkspace: '打开工作区',
+      idleSince: (age) => `空闲 ${age}`,
+      runningFor: (age) => `运行 ${age}`
+    },
+    swimlanes: {
+      configure: '配置泳道',
+      autoNotice: '当前按 Orca 机器人分组自动归类，点击配置可自定义业务线泳道。',
+      modalTitle: '配置业务线泳道',
+      modalSubtitle: '为每条泳道分配机器人与可选兜底关键词；留空时自动按 Orca 机器人分组展示。',
+      addLane: '新建泳道',
+      emptyLanes: '尚未配置自定义泳道，当前自动按 Orca 机器人分组展示。',
+      laneNamePlaceholder: '泳道名称（例如：产品与前端）',
+      botsLabel: '分配机器人',
+      noBotsYet: '暂未发现机器人，可在下方手动添加名称。',
+      addBotPlaceholder: '输入机器人名称…',
+      addBotButton: '添加',
+      keywordsLabel: '兜底关键词（可选，逗号分隔）',
+      keywordsPlaceholder: '例如：ui, design, frontend',
+      moveUp: '上移',
+      moveDown: '下移',
+      deleteLane: '删除泳道',
+      exportJson: '导出 JSON',
+      importJson: '导入 JSON',
+      copyJson: '复制 JSON',
+      saveFile: '保存文件…',
+      copied: '已复制！',
+      applyImport: '应用 JSON',
+      importPlaceholder: '粘贴泳道 JSON 数组…',
+      importApplied: (count) => `已载入 ${count} 条泳道`,
+      resetAuto: '恢复自动分组',
+      cancel: '取消',
+      save: '保存',
+      close: '关闭',
+      invalidSetting: (reason) => `swimlanesJson 设置无效：${reason}`,
+      colorLabel: '泳道颜色',
+      laneItems: (count) => `${count} 项`,
+      needsBadge: (count) => `${count} 待处理`,
+      activeBadge: (count) => `${count} 进行中`,
+      waitingBadge: (count) => `${count} 等待中`,
+      doneBadge: (count) => `${count} 已完成`
+    }
+  }
+}
 
 const frDate = (at: number, options: Intl.DateTimeFormatOptions) => new Date(at).toLocaleDateString('fr-FR', options)
 
@@ -267,6 +585,9 @@ const fr: Strings = {
     canceled: 'Annulée'
   },
   snoozedGroup: 'Reportées',
+  doneWindow: (days) => `Terminées (${days} j)`,
+  doneCount: (count, days) => `${count} terminées (${days} j)`,
+  unassignedLane: 'Non assigné',
 
   age: (count, unit) => `${count} ${{ minute: 'min', hour: 'h', day: 'j' }[unit]}`,
   shortDate: frShortDate,
@@ -308,7 +629,7 @@ const fr: Strings = {
   cutAt: (count) => `coupé à ${count} cartes`,
   answerBody: (number, title, answers) =>
     [
-      `Réponse de ton propriétaire à la carte ${number} « ${title} », envoyée depuis le panneau Bot Inbox.`,
+      `Réponse de ton propriétaire à la carte ${number} « ${title} », envoyée depuis le panneau PMO Kanban.`,
       '',
       ...answers.map((answer) =>
         answers.length > 1
@@ -325,9 +646,9 @@ const fr: Strings = {
   chatGone: "Ce chat n'est plus ouvert dans Orca",
   readingYourAnswer: (bot, time) => `que ${bot} lise ta réponse, envoyée à ${time}`,
   unreadable: (bots) => (bots.length === 1 ? `${bots[0]} illisible` : `${bots.length} bots illisibles`),
-  tooltipNothing: (missing) => `Bot Inbox : rien ne t'attend${missing}`,
-  tooltipWaiting: (cards, bots, missing) => `Bot Inbox : ${cards}${bots}${missing}`,
-  tooltipFailed: (reason) => `Bot Inbox : lecture impossible (${reason})`,
+  tooltipNothing: (missing) => `PMO Kanban : rien ne t'attend${missing}`,
+  tooltipWaiting: (cards, bots, missing) => `PMO Kanban : ${cards}${bots}${missing}`,
+  tooltipFailed: (reason) => `PMO Kanban : lecture impossible (${reason})`,
   notifyOne: (bot) => `${bot} a besoin de toi`,
   notifyMany: (count) => `${count} nouvelles cartes t'attendent`,
 
@@ -339,7 +660,8 @@ const fr: Strings = {
   edited: 'Modifiée',
 
   panel: {
-    title: 'Bot Inbox',
+    ...en.panel,
+    title: 'PMO Kanban',
     filterByBot: 'Filtrer par bot ou groupe',
     all: 'Tous',
     botTitle: (bot, needsYou, open) => `${bot} : ${needsYou ? `${needsYou} t'attendent, ` : ''}${open} ouvertes`,
@@ -367,7 +689,8 @@ const fr: Strings = {
       answered: 'a ta réponse, pas encore lue',
       waiting: 'attend',
       working: 'y travaille',
-      planned: "l'a prévue"
+      planned: "l'a prévue",
+      done: "l'a terminée"
     },
     notSent: "La réponse n'est pas partie",
     send: (reply) => `Envoyer ${reply ? `« ${reply} »` : 'la réponse'}`,
@@ -436,7 +759,15 @@ const fr: Strings = {
       snooze: 'reporter à demain, 9 h',
       chat: 'ouvrir le chat du bot',
       help: 'afficher ou masquer cette aide'
-    }
+    },
+    views: {
+      switcherLabel: 'Vue du tableau',
+      inbox: 'Boîte',
+      kanban: 'Kanban',
+      swimlanes: 'Couloirs'
+    },
+    columnEmpty: 'Aucune carte',
+    completedAt: (when) => `Terminée ${when}`
   }
 }
 
@@ -455,6 +786,9 @@ const ko: Strings = {
     canceled: '취소됨'
   },
   snoozedGroup: '나중에 보기',
+  doneWindow: (days) => `완료 (${days}일)`,
+  doneCount: (count, days) => `${days}일 완료 ${count}개`,
+  unassignedLane: '미분류',
 
   age: (count, unit) => `${count}${{ minute: '분', hour: '시간', day: '일' }[unit]}`,
   shortDate: koShortDate,
@@ -496,7 +830,7 @@ const ko: Strings = {
   cutAt: (count) => `${count}개까지만 표시`,
   answerBody: (number, title, answers) =>
     [
-      `항목 ${number} 「${title}」에 대한 소유자의 답변입니다. 봇 받은편지함 패널에서 보냈습니다.`,
+      `항목 ${number} 「${title}」에 대한 소유자의 답변입니다. PMO 칸반 패널에서 보냈습니다.`,
       '',
       ...answers.map((answer) =>
         answers.length > 1
@@ -513,9 +847,9 @@ const ko: Strings = {
   chatGone: 'Orca에서 채팅이 더 이상 열려 있지 않습니다.',
   readingYourAnswer: (bot, time) => `${bot}의 내 답변 확인 (${time} 전송)`,
   unreadable: (bots) => (bots.length === 1 ? `읽지 못한 봇: ${bots[0]}` : `읽지 못한 봇 ${bots.length}개`),
-  tooltipNothing: (missing) => `봇 받은편지함 · 답변할 항목 없음${missing}`,
-  tooltipWaiting: (cards, bots, missing) => `봇 받은편지함 · ${cards}${bots}${missing}`,
-  tooltipFailed: (reason) => `봇 받은편지함 · 봇을 읽지 못했습니다 (${reason})`,
+  tooltipNothing: (missing) => `PMO 칸반 · 답변할 항목 없음${missing}`,
+  tooltipWaiting: (cards, bots, missing) => `PMO 칸반 · ${cards}${bots}${missing}`,
+  tooltipFailed: (reason) => `PMO 칸반 · 봇을 읽지 못했습니다 (${reason})`,
   notifyOne: (bot) => `${bot}에게 답변이 필요합니다`,
   notifyMany: (count) => `답변할 새 항목 ${count}개`,
 
@@ -527,7 +861,8 @@ const ko: Strings = {
   edited: '수정됨',
 
   panel: {
-    title: '봇 받은편지함',
+    ...en.panel,
+    title: 'PMO 칸반',
     filterByBot: '봇 또는 그룹으로 필터링',
     all: '전체',
     botTitle: (bot, needsYou, open) => `${bot} · ${needsYou ? `답변 필요 ${needsYou}개 · ` : ''}열린 항목 ${open}개`,
@@ -555,7 +890,8 @@ const ko: Strings = {
       answered: '내 답변을 아직 읽지 않음',
       waiting: '대기 중',
       working: '작업 중',
-      planned: '작업 예정'
+      planned: '작업 예정',
+      done: '완료됨'
     },
     notSent: '답변을 보내지 못했습니다.',
     send: (reply) => (reply ? `「${reply}」 보내기` : '답변 보내기'),
@@ -625,9 +961,17 @@ const ko: Strings = {
       snooze: '내일 오전 9시까지 미루기',
       chat: '봇 채팅 열기',
       help: '도움말 표시 또는 숨기기'
-    }
+    },
+    views: {
+      switcherLabel: '보드 보기',
+      inbox: '받은편지함',
+      kanban: '칸반',
+      swimlanes: '스윔레인'
+    },
+    columnEmpty: '항목 없음',
+    completedAt: (when) => `${when} 완료`
   }
 }
 
 /** The strings of the language in use, read at each call so a test can switch it. */
-export const t = (): Strings => ({ en, fr, ko })[current]
+export const t = (): Strings => ({ en, zh, fr, ko })[current]

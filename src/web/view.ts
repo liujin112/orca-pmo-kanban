@@ -1,9 +1,21 @@
-// What the panel draws, computed from the board and the person's choices, with no DOM: tested in Node.
-import { ageLabel, applyFilters, choices, groupItems, isSnoozed, needsYou, whenLabel } from '../items'
+// What the panel & wide board draw, computed from the board and the person's choices, with no DOM: tested in Node.
+import {
+  ageLabel,
+  applyFilters,
+  choices,
+  compareDoneItems,
+  compareItems,
+  groupItems,
+  isSnoozed,
+  needsYou,
+  STATUSES,
+  whenLabel
+} from '../items'
 import { language, t } from '../i18n'
+import { buildSwimlaneBuckets, resolveEffectiveSwimlanes, type SwimlaneBucket } from '../swimlanes'
+import type { Board, BotItem, ItemStatus, LinkedPr, SwimlaneConfig } from '../protocol'
 
 export { isSnoozed }
-import type { Board, BotItem, ItemStatus, LinkedPr } from '../protocol'
 
 /** Rows shown before "Show N more": more for what waits on you, so the folded headers stay near. */
 export const ROW_CAP = 6
@@ -20,6 +32,7 @@ export type Choices = {
   group: string | null
   open: GroupKey[]
   uncapped: GroupKey[]
+  includeDone?: boolean
 }
 
 export type BotChip = { name: string; avatar: string | null; needsYou: number; open: number }
@@ -56,9 +69,21 @@ export type View = {
   empty: 'none' | 'filtered' | null
 }
 
+/** Every bot name known to the board, including bots with zero open items. */
+export function allDiscoveredBots(board: Board): string[] {
+  const names = [
+    ...(board.allBots ?? []),
+    ...board.items.map((item) => item.bot),
+    ...(board.doneItems ?? []).map((item) => item.bot),
+    ...board.groups.flatMap((group) => group.members),
+    ...Object.keys(board.avatars)
+  ]
+  return choices(names)
+}
+
 /** The bots in the strip: those with something waiting on you first, then by name. */
 function botChips(board: Board): BotChip[] {
-  return choices(board.items.map((item) => item.bot))
+  return choices([...board.items.map((item) => item.bot), ...(board.doneItems ?? []).map((item) => item.bot)])
     .map((name) => {
       const own = board.items.filter((item) => item.bot === name)
       return {
@@ -74,11 +99,13 @@ function botChips(board: Board): BotChip[] {
 const waitsOnYou = (items: readonly BotItem[], now: number) =>
   items.filter((item) => item.status === 'needs_you' && !isSnoozed(item, now)).length
 
-/** The groups in the strip, in the sidebar's order: those whose members hold an open item. */
+/** The groups in the strip, in the sidebar's order: those whose members hold an open or recent done item. */
 function groupChips(board: Board): GroupChip[] {
+  const doneItems = board.doneItems ?? []
   return board.groups.flatMap((group) => {
     const own = board.items.filter((item) => group.members.includes(item.bot))
-    if (!own.length) return []
+    const ownDone = doneItems.filter((item) => group.members.includes(item.bot))
+    if (!own.length && !ownDone.length) return []
     return [
       {
         id: group.id,
@@ -91,6 +118,15 @@ function groupChips(board: Board): GroupChip[] {
   })
 }
 
+function scopedBots(board: Board, bot: string | null, group: string | null): string[] | null {
+  if (bot !== null) return [bot]
+  if (group !== null) {
+    const found = board.groups.find((entry) => entry.id === group)
+    if (found) return found.members
+  }
+  return null
+}
+
 export function buildView(board: Board, chosen: Choices): View {
   const bots = botChips(board)
   const teams = groupChips(board)
@@ -99,18 +135,26 @@ export function buildView(board: Board, chosen: Choices): View {
   const chosenTeam = bot === null ? teams.find((chip) => chip.id === chosen.group) : undefined
   const team = chosenTeam?.id ?? null
   const now = board.loadedAt
-  const filtered = applyFilters(board.items, {
-    bots: bot !== null ? [bot] : chosenTeam ? chosenTeam.members.map((member) => member.name) : null
-  })
+  const filterBots = bot !== null ? [bot] : chosenTeam ? chosenTeam.members.map((member) => member.name) : null
+  const filtered = applyFilters(board.items, { bots: filterBots })
   const shown = filtered.filter((item) => !isSnoozed(item, now))
   const snoozed = filtered
     .filter((item) => isSnoozed(item, now))
     .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number)
+  const doneWindowDays = board.doneWindowDays ?? 0
+  const filteredDone =
+    chosen.includeDone && doneWindowDays > 0
+      ? applyFilters(board.doneItems ?? [], { bots: filterBots }).sort(compareDoneItems)
+      : []
+
   const { count, oldestAt } = needsYou(shown)
   const waitingBots = new Set(shown.filter((item) => item.status === 'needs_you').map((item) => item.bot)).size
   const sections: { status: GroupKey; label: string; items: BotItem[] }[] = [
     ...groupItems(shown),
-    ...(snoozed.length ? [{ status: 'snoozed' as const, label: t().snoozedGroup, items: snoozed }] : [])
+    ...(snoozed.length ? [{ status: 'snoozed' as const, label: t().snoozedGroup, items: snoozed }] : []),
+    ...(filteredDone.length
+      ? [{ status: 'done' as const, label: t().doneWindow(doneWindowDays), items: filteredDone }]
+      : [])
   ]
   const groups = sections.map((group) => {
     const uncapped = chosen.uncapped.includes(group.status)
@@ -148,7 +192,93 @@ export function buildView(board: Board, chosen: Choices): View {
     teams,
     team,
     groups,
-    empty: groups.length ? null : board.items.length ? 'filtered' : 'none'
+    empty: groups.length ? null : board.items.length || (board.doneItems?.length ?? 0) ? 'filtered' : 'none'
+  }
+}
+
+export type KanbanColumn = {
+  status: ItemStatus
+  label: string
+  items: BotItem[]
+}
+
+export type KanbanView = {
+  columns: KanbanColumn[]
+  snoozed: BotItem[]
+  doneCount: number
+}
+
+/** Builds status columns for Kanban view (with optional Done window column). */
+export function buildKanbanView(
+  board: Board,
+  scope: { bot: string | null; group: string | null },
+  includeDone: boolean
+): KanbanView {
+  const filterBots = scopedBots(board, scope.bot, scope.group)
+  const filteredOpen = applyFilters(board.items, { bots: filterBots })
+  const now = board.loadedAt
+  const active = filteredOpen.filter((item) => !isSnoozed(item, now))
+  const snoozed = filteredOpen
+    .filter((item) => isSnoozed(item, now))
+    .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number)
+  const doneWindowDays = board.doneWindowDays ?? 0
+  const filteredDone = applyFilters(board.doneItems ?? [], { bots: filterBots }).sort(compareDoneItems)
+
+  const columns: KanbanColumn[] = STATUSES.map((status) => ({
+    status,
+    label: t().status[status],
+    items: active.filter((item) => item.status === status).sort(compareItems)
+  }))
+
+  if (includeDone && doneWindowDays > 0) {
+    columns.push({
+      status: 'done',
+      label: t().doneWindow(doneWindowDays),
+      items: filteredDone
+    })
+  }
+
+  return { columns, snoozed, doneCount: filteredDone.length }
+}
+
+export type SwimlanesView = {
+  mode: 'custom' | 'auto'
+  lanes: SwimlaneBucket[]
+  snoozed: BotItem[]
+  doneCount: number
+  statuses: ItemStatus[]
+}
+
+/** Builds workstream swimlanes × statuses view. */
+export function buildSwimlanesView(
+  board: Board,
+  scope: { bot: string | null; group: string | null },
+  customLanes: readonly SwimlaneConfig[],
+  includeDone: boolean
+): SwimlanesView {
+  const filterBots = scopedBots(board, scope.bot, scope.group)
+  const filteredOpen = applyFilters(board.items, { bots: filterBots })
+  const now = board.loadedAt
+  const active = filteredOpen.filter((item) => !isSnoozed(item, now))
+  const snoozed = filteredOpen
+    .filter((item) => isSnoozed(item, now))
+    .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number)
+  const doneWindowDays = board.doneWindowDays ?? 0
+  const filteredDone = applyFilters(board.doneItems ?? [], { bots: filterBots }).sort(compareDoneItems)
+  const showDone = includeDone && doneWindowDays > 0
+
+  const effective = resolveEffectiveSwimlanes(customLanes, board.groups, allDiscoveredBots(board))
+  // Keep user-configured empty lanes visible when no bot/group filter is narrowing the board
+  const showEmptyLanes = effective.mode === 'custom' && filterBots === null
+  const lanes = buildSwimlaneBuckets(active, filteredDone, effective.lanes, showDone, showEmptyLanes)
+  const statuses: ItemStatus[] = showDone ? [...STATUSES, 'done'] : [...STATUSES]
+
+  return {
+    mode: effective.mode,
+    lanes,
+    snoozed,
+    doneCount: filteredDone.length,
+    statuses
   }
 }
 

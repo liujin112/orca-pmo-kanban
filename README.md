@@ -1,70 +1,124 @@
-# Bot Inbox
+# PMO Kanban
 
-Every item your [Orca](https://orca.dev) bots wait on you for, in one panel of the right sidebar, instead of one chat per bot. Answer a bot's question from the panel, snooze what can wait, and see the pull requests each item links to.
+A multi-bot PMO Kanban board plugin for [Orca](https://orca.dev), built on top of [`ablause/orca-bot-inbox`](https://github.com/ablause/orca-bot-inbox) (MIT License).
 
-![Bot Inbox: four bot chats struck through down to One inbox, beside the panel showing a release question with its proposed replies](assets/cover.png)
+Track every open item and recent completion across local and paired-server Orca bots in one place — with **Inbox**, **Kanban**, and **Workstream Swimlanes** views in the right sidebar, plus a full-width **`.pmoboard` custom editor tab** in Orca's main editor area.
 
-It reads the bots of the Orca on this computer through the `orca` CLI, keeps reading them while Orca runs, and counts what needs you in the status bar.
+![PMO Kanban board organizing multi-bot items across status columns and workstream swimlanes](assets/cover.png)
 
-## What you get
+## Features
 
-- **What needs you, first.** The panel opens on how many items need you, at how many bots, and how long the oldest has waited. Items are grouped by status: **Needs you** and **In progress** open, **Waiting**, **Planned** and **Snoozed** folded. Within a group, an item with a deadline comes first, the nearest first, then the oldest. A strip of the bots' mascots filters the list by bot, and each bot group leads it with its members' faces, as Orca's Bots sidebar draws it, to show its members' items together.
-- **One row, two lines.** Each row shows the bot's mascot, the item's number and title, the question the bot asked or what it waits on, the bot's name, the age, and one chip: an overdue deadline, then failing checks on a linked pull request, then a deadline, then the pull request's state. A dot marks an item that needs you and that you have not opened yet.
-- **Answer from the panel.** An unfolded item shows the decision first: each question the bot asks over one card of proposed replies, the recommended one first and starred, then **Other…** for your own words. With one question, picking a reply (a click or its digit key) is the answer: it posts to the bot in the item's chat after four seconds to undo. With several, they come one at a time: an answered one folds to a line you can change, the last pick sends them all with the same four seconds, and **Send now** sends what is answered so far. The explanation, the linked pull requests, the description and the history follow, folded when long. In the card's corner, beside its age, the chat icon shows the bot's workspace in Orca and the clock snoozes it.
-- **Triage from the row.** On hover or keyboard focus, a row that needs you offers the recommended reply in one press when the bot asks a single question, with four seconds to undo, and a clock that snoozes it until tomorrow.
-- **Snooze.** Set an item aside until tomorrow, next Monday or a week out, each at 9 AM. It leaves its group and the count, and comes back on its day with a notification.
-- **Status bar and notifications.** A status bar item counts the items that need you, amber when there is one, and opens the panel. A desktop notification names each item that newly needs you.
-- **Keyboard.** `J` and `K` move between items, `1` to `9` answer the open question, `Enter` sends the recommended reply, the arrows unfold and fold, `R` snoozes until tomorrow, `C` opens the bot's chat, `?` lists the shortcuts.
-- **Bot groups.** An item a bot raised in a group's conversation says so on its row (`Release Manager in Dev Group`), and **Open chat** shows that group's conversation.
-- **Linked pull requests.** The pull requests a bot linked to an item show with the state Orca last checked (checks failing, running or passed, draft, merged), each opening on GitHub.
-- **English or French.** The **Language** setting (Settings, Plugins, Bot Inbox) follows the system language by default. Deadlines are read in both languages, whatever the panel speaks.
-
-![An unfolded item: the bot's question over a card of three proposed replies, the suggested one starred, Other... for your own words, and the chat and snooze icons beside the item's age](assets/screenshot-answer.png)
+- **Three Views + Full-Width `.pmoboard` Tab**:
+  - **Inbox**: fast Needs-you triage list (deadlines first, then oldest) with collapsible groups.
+  - **Kanban**: status columns (`Needs you` | `In progress` | `Waiting` | `Planned` | optional `Done (7d)`).
+  - **Swimlanes**: user-configured Workstream Swimlanes × Statuses with per-lane counts (`needs you`, `active`, `waiting`, `done`) and expandable cards.
+  - **Wide Editor Tab**: create a **PMO Kanban Board** (`.pmoboard`) from Orca's tab bar `+` menu or command palette to open the live board across the full main editor area.
+- **User-Configurable Workstream Swimlanes**:
+  - Starts cleanly with zero hardcoded lanes — automatically groups by Orca's native **Bot Groups** (plus individual ungrouped bots) out of the box.
+  - Built-in **Swimlane Config Modal** to create, rename, color, reorder, and delete swimlanes, pick discovered bots via clickable chips, add optional fallback keywords (matched against item title / chat title), and **Export / Import JSON** in one click.
+  - Also configurable via the `swimlanesJson` plugin setting; unmatched items automatically land in **Unassigned** / **未分组**.
+- **Inline Needs-you Replies & Triage** (preserved from `Bot Inbox`):
+  - Expand any card to see bot questions, suggested replies (recommended first and starred), `Other…` custom reply input, **4-second Undo**, multi-question stepping, **Snooze** (tomorrow / Monday / next week at 9 AM), linked GitHub PR badges with CI status, Markdown descriptions, activity history, and one-click **Open chat**.
+  - Full keyboard support (`J`/`K`, `1`–`9`, `Enter`, `←`/`→`, `R`, `C`, `?`).
+- **7-Day Done Window (`Done (7d)`)**:
+  - Configurable `doneWindowDays` setting (`0`–`30`, default `7`; `0` disables Done fetching).
+  - Bounded single-page fetch (`--status done --limit 50`) per bot so polling stays fast.
+- **Real-Time Workspace & Worker Health Strip**:
+  - Top health strip displaying live **working agents**, **idle non-bot-home worktrees (24h)**, and **needs-you** counts from `orca worktree ps --since 24h --json`.
+  - Click to expand the health drawer listing active workers and stale idle worktrees, and jump directly to any workspace.
+- **Native Localization**: English (`en`), Simplified Chinese (`zh` / `简体中文`), French (`fr`), and Korean (`ko`), auto-detected from system locale by default.
+- **Side-by-Side Coexistence**: Uses distinct plugin ID (`pmo-kanban`), panel ID, status bar ID (`pmo-needs-you`), command IDs, and storage keys so it installs cleanly alongside `ablause.bot-inbox`.
 
 ## Install
 
-Needs Orca 1.4.265 or newer, with at least one bot.
-
-In Orca, open Settings, then Plugins, search for **Bot Inbox** and install it. Or from a terminal:
+Requires Orca `>=1.4.265` with at least one bot.
 
 ```sh
-orca plugin install ablause/orca-bot-inbox
+orca plugin install liujin112/orca-pmo-kanban
 ```
 
-Orca shows what the plugin may do and asks you to approve it. The panel appears as **Bot Inbox** in the right sidebar.
+Orca will display the plugin's requested permissions and ask you to approve them. Once enabled, open **PMO Kanban** in the right sidebar (or click the **PMO** counter in the status bar), or open a full-width board via **`+` -> PMO Kanban Board** (`.pmoboard`).
 
-## What it is allowed to do
+## Custom Swimlanes JSON Example
 
-The plugin runs its own code on your machine, as you, which Orca marks as **Full access**: its worker is a Node process so it can run the `orca` CLI and read the bots' mascots from disk. Here is what that code does with it.
+Click the sliders icon in the board header (or paste into Settings → Plugins → **PMO Kanban** → **Workstream swimlanes (JSON)**):
 
-- **Your bots.** No plugin API lists bot items, so the worker runs `orca bot list` and `orca bot item list` for each bot, and `orca bot item show` when you unfold an item. Closed and canceled items are left out.
-- **Your bot groups.** No CLI command or plugin API lists them either, so the worker reads them from Orca's own database (`orchestration.db` in Orca's data folder), opened read-only for one query and closed at once. It never writes there; if the database cannot be read, the panel shows bots alone.
-- **Your answers.** The only thing it ever sends is the answer you pick or press **Send answer** for, through `orca orchestration send` to the bot that owns the item, as a message in the item's chat. The item is read again first, so an answer never lands on a question already settled or answered.
-- **Orca.** `workspace:write` is used only to show a bot's workspace when you press **Open chat**; `workspace:read` to list workspace entries (ID, path, host, and kind) so **Open chat** can match a paired server's Git worktree to its local workspace ID; `agent:read` to read the bots again when an agent's status settles; `notifications:show` for what newly needs you; `settings:own` for the language.
-- **Storage.** It keeps your snoozes, the answers it sent and which items you have seen in its own storage (`storage:own`), by item number.
+```json
+[
+  {
+    "id": "product",
+    "name": "Product & UI",
+    "color": "blue",
+    "bots": ["frontend-bot"],
+    "keywords": ["ui", "design", "checkout"]
+  },
+  {
+    "id": "data-ml",
+    "name": "Data & ML",
+    "color": "emerald",
+    "bots": ["data-bot"],
+    "keywords": ["dataset", "pipeline", "eval"]
+  },
+  {
+    "id": "research",
+    "name": "Research",
+    "color": "violet",
+    "bots": ["research-bot"],
+    "keywords": ["paper", "benchmark"]
+  },
+  {
+    "id": "platform",
+    "name": "Platform",
+    "color": "amber",
+    "bots": ["infra-bot"]
+  }
+]
+```
 
-It never changes, closes or reassigns an item, makes no network call and keeps no analytics.
+Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `slate` (or a `#RGB` / `#RRGGBB` hex value).
 
-## Limits
+## 中文快速上手
 
-- Tested on macOS. The mascots are read from the Orca app's own assets; a bot whose mascot cannot be found gets its initials.
-- The bots are read every 45 seconds and once an agent's status settles, so a change made elsewhere can take that long to show.
-- An answer is a message in the item's chat, not a click on the bot's own reply buttons: the bot reads it as it reads anything you write there.
-- A bot with more than 500 open items is cut at 500, and the panel says so.
-- Orca manifests cannot be localised, so the panel's title and command stay in English.
+1. **安装插件**（需 Orca `>=1.4.265`）：
+
+   ```sh
+   orca plugin install liujin112/orca-pmo-kanban
+   ```
+
+2. **切换中文界面**：默认跟随系统语言自动切换为 **简体中文**；也可在 `Settings → Plugins → PMO Kanban → Language` 中手动选择 **简体中文**。
+3. **三种视图 + 宽屏标签页**：
+   - 在右侧边栏打开 **PMO 看板**，可在顶部切换 **收件箱 / 看板 / 泳道** 视图，并一键开关 **已完成 (7天)** 列。
+   - 如需宽屏全览，可在主编辑区标签栏点击 **`+` → PMO Kanban Board** 新建 `.pmoboard` 标签页。
+4. **自定义业务线泳道**：
+   - 默认不内置任何私人泳道，开箱即自动按 Orca 原生机器人分组展示。
+   - 点击右上角配置图标即可可视化增删泳道、勾选机器人、配置兜底关键词，并支持一键 **导出 / 导入 JSON**。
+5. **工作区健康状态条**：顶部实时展示运行中 Agent 数量、近 24 小时空闲工作树与待处理数，点击即可展开列表并跳转对应工作区。
+
+## What It Is Allowed to Do
+
+PMO Kanban runs as a `trusted-worker` plugin so its Node worker can invoke the local `orca` CLI and read bot avatars from disk:
+
+- **Bot items**: runs read-only `orca bot list`, `orca bot item list` (open items + optional single bounded page of recent `--status done` items), and `orca bot item show` on expand. Never closes, edits, or reassigns items.
+- **Bot groups**: reads Orca's local `orchestration.db` in read-only mode to display Orca bot groups and jump to group conversations; never writes to it.
+- **Worktree health**: runs read-only `orca worktree ps --since 24h --json` to display active workers and idle worktrees.
+- **Inline replies**: sends only the explicit reply you choose or type via `orca orchestration send --from plugin:pmo-kanban` to the owning bot's item chat, after re-verifying the item still needs your answer.
+- **Orca capabilities**: `workspace:read` and `workspace:write` (open bot chats and workspaces from the health drawer), `agent:read` (refresh when agent status settles), `notifications:show` (new Needs-you arrivals), `storage:own` (snoozes, seen items, swimlane config, view preference), `settings:own` (language, default view, Done window, optional swimlanes JSON).
+
+It makes no network requests and collects no telemetry.
 
 ## Develop
 
 ```sh
-npm install
-scripts/orca-types.sh .
+npm ci
+ORCA_VERSION=1.4.272 scripts/orca-types.sh .
 npm run check
 npm test
-orca plugin dev watch .
+orca plugin validate . --json
 ```
 
-`npm install` writes no symlinks (see `.npmrc`): Orca refuses a plugin folder that holds one, and `orca plugin dev watch .` loads this folder as it is.
+`npm install` writes no symlinks (see `.npmrc`), as Orca refuses plugin directories containing symlinks.
 
-## License
+## Attribution & License
 
-[MIT](LICENSE). The bundled Preact, htm and Lucide icons keep their own licenses, in `src/vendor`.
+Derived from [`ablause/orca-bot-inbox`](https://github.com/ablause/orca-bot-inbox) by [ablause](https://github.com/ablause).  
+Released under the [MIT License](LICENSE). Bundled Preact, htm, and Lucide icon paths retain their respective licenses in `src/vendor`.

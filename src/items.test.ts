@@ -311,3 +311,83 @@ test('the Language setting wins over the machine, and auto or anything else foll
   assert.equal(localeLanguage('kok-IN'), 'en')
   assert.equal(localeLanguage('en-US'), 'en')
 })
+
+test('Simplified Chinese (zh) groups, ages, dates, and Chinese deadline mentions', async () => {
+  const { resolveLanguage, localeLanguage } = await import('./i18n.ts')
+  assert.equal(resolveLanguage('zh'), 'zh')
+  assert.equal(localeLanguage('zh-CN'), 'zh')
+  assert.equal(localeLanguage('zh-Hans'), 'zh')
+  assert.equal(localeLanguage('zh_CN.UTF-8'), 'zh')
+  assert.equal(localeLanguage('zh-TW'), 'zh')
+  assert.equal(localeLanguage('zh'), 'zh')
+
+  await inLanguage('zh', () => {
+    assert.deepEqual(
+      groupItems([item({ number: 1, status: 'planned' }), item({ number: 2 })]).map((group) => group.label),
+      ['待你处理', '计划中']
+    )
+    assert.equal(ageLabel(NOW - 10_000, NOW), '1分钟')
+    assert.equal(ageLabel(NOW - 3 * 3_600_000, NOW), '3小时')
+    assert.equal(whenLabel(NOW - 2 * DAY, NOW), '2天')
+    assert.equal(whenLabel(NOW - 12 * DAY, NOW), '11月13日')
+    assert.equal(dateMention(NOW, 'merge before Dec 1'), '12月1日')
+    assert.equal(dateMention(NOW, '12月1日上线'), '12月1日')
+    assert.equal(dateMention(NOW, '截止11月20日提交'), '已逾期 (11月20日)')
+    assert.equal(dateMention(NOW, 'ship it by Friday'), '周五')
+  })
+})
+
+test('toDoneBotItem filters completed items by cutoff window and normalizeDoneWindowDays clamps bounds', async () => {
+  const { compareDoneItems, normalizeDoneWindowDays, toDoneBotItem } = await import('./items')
+  assert.equal(normalizeDoneWindowDays(7), 7)
+  assert.equal(normalizeDoneWindowDays(0), 0)
+  assert.equal(normalizeDoneWindowDays(-5), 0)
+  assert.equal(normalizeDoneWindowDays(99), 30)
+  assert.equal(normalizeDoneWindowDays(4.9), 4)
+  assert.equal(normalizeDoneWindowDays('bad', 7), 7)
+
+  const cutoff = NOW - 7 * DAY
+  const recent = toDoneBotItem(
+    'frontend-bot',
+    {
+      number: 11,
+      status: 'done',
+      title: 'Ship dark theme',
+      createdAt: NOW - 10 * DAY,
+      closedAt: NOW - 2 * DAY,
+      chat: { id: 'chat-1', title: 'UI Polish' }
+    },
+    cutoff,
+    NOW
+  )
+  assert.equal(recent?.status, 'done')
+  assert.equal(recent?.chatTitle, 'UI Polish')
+  assert.equal(recent?.closedAt, NOW - 2 * DAY)
+
+  const stale = toDoneBotItem(
+    'frontend-bot',
+    { number: 12, status: 'done', title: 'Ancient task', createdAt: NOW - 20 * DAY, closedAt: NOW - 10 * DAY },
+    cutoff,
+    NOW
+  )
+  assert.equal(stale, null)
+
+  const openIgnored = toDoneBotItem(
+    'frontend-bot',
+    { number: 13, status: 'in_progress', title: 'Not done', createdAt: NOW - DAY },
+    cutoff,
+    NOW
+  )
+  assert.equal(openIgnored, null)
+
+  const newer = toDoneBotItem(
+    'data-bot',
+    { number: 14, status: 'done', title: 'Refresh dataset', createdAt: NOW - 3 * DAY, updatedAt: NOW - DAY },
+    cutoff,
+    NOW
+  )!
+  assert.deepEqual(
+    [recent!, newer].sort(compareDoneItems).map((row) => row.number),
+    [14, 11]
+  )
+})

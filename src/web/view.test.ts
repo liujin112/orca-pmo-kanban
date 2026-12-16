@@ -220,3 +220,89 @@ test('the English header counts with plurals, and the folds and snoozes read in 
     )
   })
 })
+
+test('buildKanbanView builds status columns with optional Done window and separates snoozed items', async () => {
+  const { buildKanbanView } = await import('./view')
+  const fullBoard: Board = {
+    loadedAt: NOW,
+    failures: [],
+    groups: [],
+    avatars: {},
+    snoozedHere: [],
+    doneWindowDays: 7,
+    items: [
+      item({ number: 1, bot: 'frontend-bot', status: 'needs_you' }),
+      item({ number: 2, bot: 'data-bot', status: 'in_progress' }),
+      item({ number: 3, bot: 'frontend-bot', status: 'waiting', snoozedUntil: NOW + DAY })
+    ],
+    doneItems: [item({ number: 4, bot: 'frontend-bot', status: 'done', closedAt: NOW - DAY })]
+  }
+  await inLanguage('en', () => {
+    const withoutDone = buildKanbanView(fullBoard, { bot: null, group: null }, false)
+    assert.deepEqual(
+      withoutDone.columns.map((c) => [c.status, c.items.length]),
+      [
+        ['needs_you', 1],
+        ['in_progress', 1],
+        ['waiting', 0],
+        ['planned', 0]
+      ]
+    )
+    assert.deepEqual(
+      withoutDone.snoozed.map((i) => i.number),
+      [3]
+    )
+
+    const withDone = buildKanbanView(fullBoard, { bot: 'frontend-bot', group: null }, true)
+    assert.deepEqual(
+      withDone.columns.map((c) => [c.status, c.label, c.items.length]),
+      [
+        ['needs_you', 'Needs you', 1],
+        ['in_progress', 'In progress', 0],
+        ['waiting', 'Waiting', 0],
+        ['planned', 'Planned', 0],
+        ['done', 'Done (7d)', 1]
+      ]
+    )
+  })
+})
+
+test('buildSwimlanesView supports auto bot-groups mode and custom swimlanes mode with Done column', async () => {
+  const { buildSwimlanesView } = await import('./view')
+  const fullBoard: Board = {
+    loadedAt: NOW,
+    failures: [],
+    groups: [{ id: 'g1', name: 'Product Squad', members: ['frontend-bot'] }],
+    allBots: ['frontend-bot', 'data-bot'],
+    avatars: {},
+    snoozedHere: [],
+    doneWindowDays: 7,
+    items: [
+      item({ number: 1, bot: 'frontend-bot', status: 'needs_you', title: 'Review nav' }),
+      item({ number: 2, bot: 'data-bot', status: 'in_progress', title: 'Train baseline' })
+    ],
+    doneItems: [item({ number: 3, bot: 'data-bot', status: 'done', title: 'Clean eval set', closedAt: NOW - DAY })]
+  }
+
+  const auto = buildSwimlanesView(fullBoard, { bot: null, group: null }, [], true)
+  assert.equal(auto.mode, 'auto')
+  assert.deepEqual(
+    auto.lanes.map((l) => [l.name, l.counts.total, l.counts.done]),
+    [
+      ['Product Squad', 1, 0],
+      ['data-bot', 2, 1]
+    ]
+  )
+
+  const custom = buildSwimlanesView(
+    fullBoard,
+    { bot: null, group: null },
+    [{ id: 'product', name: 'Product & UI', color: 'blue', bots: ['frontend-bot'] }],
+    true
+  )
+  assert.equal(custom.mode, 'custom')
+  assert.equal(custom.lanes.length, 2)
+  assert.equal(custom.lanes[0]!.name, 'Product & UI')
+  assert.equal(custom.lanes[1]!.isUnassigned, true)
+  assert.equal(custom.lanes[1]!.counts.total, 2)
+})

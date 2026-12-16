@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    name: Format and types
+    name: Format, types, and tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,3 +24,4 @@ jobs:
         env:
           ORCA_VERSION: 1.4.272
       - run: npm run check
+      - run: npm test

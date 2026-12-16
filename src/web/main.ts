@@ -1,6 +1,7 @@
-// The panel's page: Orca wraps this module in a generated document. Preact draws the views.
+// Sidebar panel entry: Orca wraps this module in an isolated frame. Preact renders the PMO Kanban UI.
 import { html, render } from '../vendor/preact.mjs'
 import { language, resolveLanguage, setLanguage } from '../i18n'
+import type { ViewMode } from '../protocol'
 import { App } from './app'
 import { STYLES } from './style'
 
@@ -13,11 +14,18 @@ orca.on('theme', ({ colorScheme }) => document.documentElement.classList.toggle(
 const root = document.createElement('div')
 document.body.append(root)
 
-// the Language setting picks the strings; changing it redraws the panel in the new language
+const VALID_VIEWS = new Set<ViewMode>(['inbox', 'kanban', 'swimlanes'])
+
 async function draw(): Promise<void> {
-  const setting = await orca.settings.get('language').catch(() => undefined)
-  setLanguage(resolveLanguage(setting))
-  render(html`<${App} key=${language()} />`, root)
+  const [langSetting, viewSetting] = await Promise.all([
+    orca.settings.get('language').catch(() => undefined),
+    orca.settings.get('defaultView').catch(() => undefined)
+  ])
+  setLanguage(resolveLanguage(langSetting))
+  const defaultView: ViewMode =
+    typeof viewSetting === 'string' && VALID_VIEWS.has(viewSetting as ViewMode) ? (viewSetting as ViewMode) : 'kanban'
+  render(html`<${App} key=${language()} surface="panel" defaultView=${defaultView} />`, root)
 }
+
 orca.settings.onDidChange(() => void draw())
 void draw()

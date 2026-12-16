@@ -1,13 +1,30 @@
-// The panel: a header that says what waits on you, a strip of bot tiles to filter by, then the
-// items grouped by status. A press unfolds an item; its bot's chat is one more press away.
+// PMO Kanban UI: works in both the right sidebar panel and the full-width `.pmoboard` custom editor.
+// Preserves all Bot Inbox triage flows (inline multi-question replies with 4s undo, snooze, linked PRs,
+// bot groups, keyboard shortcuts) while adding Inbox / Kanban / Swimlanes views, 7-day Done review,
+// user-configurable workstream swimlanes, and a real-time Workspace & Worker Health Strip.
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact.mjs'
 import { whenLabel } from '../items'
 import { t } from '../i18n'
-import type { Board, BotItem, FocusRequest, ItemDetail, LinkedPr } from '../protocol'
+import { matchSwimlane, resolveSwimlanesState, type StoredSwimlanes } from '../swimlanes'
+import type {
+  Board,
+  BotItem,
+  FocusRequest,
+  ItemDetail,
+  ItemStatus,
+  LinkedPr,
+  SwimlaneConfig,
+  ViewMode
+} from '../protocol'
 import { plainText } from '../detail'
+import { HealthStrip } from './health-strip'
 import { parseInline, parseMarkdown, type Inline } from './markdown'
+import { SwimlaneModal } from './swimlane-modal'
 import {
+  allDiscoveredBots,
   askOf,
+  buildKanbanView,
+  buildSwimlanesView,
   buildView,
   DEFAULT_OPEN,
   isSnoozed,
@@ -22,17 +39,18 @@ import {
 } from './view'
 
 const REFRESH_EVERY_MS = 3 * 60_000
-const SEEN_KEY = 'seen'
+const SEEN_KEY = 'pmo:seen'
+const SWIMLANES_KEY = 'pmo:swimlanes'
+const UI_STATE_KEY = 'pmo:uiState'
 /** The replies a question lists before it points to the chat for the rest. */
 const MAX_REPLIES = 5
-/** The replies a question shows, the recommended first, as Orca orders them; the others keep the bot's order. */
 function shownReplies<Reply extends { recommended: boolean }>(replies: Reply[]): Reply[] {
   return [...replies.filter((reply) => reply.recommended), ...replies.filter((reply) => !reply.recommended)].slice(
     0,
     MAX_REPLIES
   )
 }
-/** How long a reply sent from a row can still be taken back. */
+/** How long a reply sent from a row/card can still be taken back. */
 const UNDO_MS = 4_000
 const FIRST_READ_RETRIES = 3
 const RETRY_AFTER_MS = 3_000
@@ -56,6 +74,7 @@ const PATHS = {
     'M8 12h.01',
     'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z'
   ],
+  sliders: ['M4 21v-7', 'M4 10V3', 'M12 21v-9', 'M12 8V3', 'M20 21v-5', 'M20 12V3', 'M1 14h6', 'M9 8h6', 'M17 16h6'],
   clock: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M12 7v5l3 2'],
   check: ['M20 6 9 17l-5-5'],
   star: [
@@ -107,12 +126,24 @@ function Icon({ name, size = 14, spin = false }: { name: keyof typeof PATHS; siz
   </svg>`
 }
 
-/** Linear-style status rings: needs you is a filled amber dot, in progress half full, waiting a quarter, planned dashed. */
+/** Linear-style status rings: needs you amber dot, in progress half, waiting quarter, planned dashed, done green check. */
 function StatusRing({ status }: { status: GroupKey }) {
   if (status === 'snoozed')
     return html`<svg class="icon" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
       <circle cx="7" cy="7" r="5.5" fill="none" stroke="var(--waiting)" stroke-width="1.5" />
       <path d="M7 4.2V7l1.9 1.2" fill="none" stroke="var(--waiting)" stroke-width="1.3" stroke-linecap="round" />
+    </svg>`
+  if (status === 'done')
+    return html`<svg class="icon" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+      <circle cx="7" cy="7" r="5.5" fill="none" stroke="var(--success)" stroke-width="1.5" />
+      <path
+        d="M4.5 7.2 6.2 8.9 9.6 5.4"
+        fill="none"
+        stroke="var(--success)"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
     </svg>`
   const color = {
     needs_you: 'var(--needs)',
@@ -147,21 +178,17 @@ function Avatar({ name, src, size }: { name: string; src: string | null; size: n
       style=${`width:${size}px;height:${size}px`}
     />`
   const initials = name
-    .split(/\s+/)
+    .split(/[\s_-]+/)
     .filter((word) => /^[\p{L}\p{N}]/u.test(word))
     .map((word) => word[0])
     .join('')
     .slice(0, 2)
     .toUpperCase()
   return html`<span class="avatar fallback" style=${`width:${size}px;height:${size}px`} aria-hidden="true"
-    >${initials}</span
+    >${initials || name.slice(0, 2).toUpperCase()}</span
   >`
 }
 
-/**
- * Where a group's faces sit in a 28px slot, back to front: Orca's filled layout, made to sit beside
- * square bot pictures, turned upside down so three members read as a triangle under the count badge.
- */
 const FACE_SPOTS: Record<1 | 2 | 3, { x: number; y: number; size: number }[]> = {
   1: [{ x: 2, y: 2, size: 24 }],
   2: [
@@ -177,13 +204,8 @@ const FACE_SPOTS: Record<1 | 2 | 3, { x: number; y: number; size: number }[]> = 
 const FACE_SLOT = 28
 const FACE_GAP = 1.5
 
-/**
- * A group's members as overlapping circles: up to three faces, past that two and a "+N". Each face
- * is cut clear where a later one overlaps it, so the gap reads on any background, hover included.
- */
 function GroupFaces({ members, size }: { members: GroupChip['members']; size: number }) {
   const scale = size / FACE_SLOT
-  // the first member sits in front of the second; a fourth and beyond fold into "+N"
   const [first, second, ...rest] = members
   const shown = second ? [second, first!, ...(rest.length > 1 ? [null] : rest)] : members
   const spots = FACE_SPOTS[Math.min(shown.length, 3) as 1 | 2 | 3].map((spot) => ({
@@ -215,7 +237,6 @@ function GroupFaces({ members, size }: { members: GroupChip['members']; size: nu
   </span>`
 }
 
-/** The list's narrowing: one bot, one group, or neither for every bot. */
 type Scope = Pick<Choices, 'bot' | 'group'>
 const EVERY_BOT: Scope = { bot: null, group: null }
 
@@ -233,7 +254,6 @@ function BotStrip({
   const strings = t().panel
   const count = (needsYou: number) =>
     needsYou ? html`<span class="count" aria-hidden="true">${needsYou}</span>` : null
-  // the strip scrolls sideways: each edge that hides tiles fades, so the strip says it holds more
   const strip = useRef<HTMLDivElement>(null)
   const [hidden, setHidden] = useState({ start: false, end: false })
   const measure = () => {
@@ -243,15 +263,12 @@ function BotStrip({
     const end = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
     setHidden((was) => (was.start === start && was.end === end ? was : { start, end }))
   }
-  // each render may change a tile's width without resizing the strip: measure again after it
   useEffect(measure)
   useEffect(() => {
     const observer = new ResizeObserver(measure)
     if (strip.current) observer.observe(strip.current)
     return () => observer.disconnect()
   }, [])
-  // a mouse wheel turns vertically: the strip takes it sideways until it reaches an end, then the
-  // panel scrolls on
   const onWheel = (event: WheelEvent) => {
     const el = strip.current
     if (!el || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return
@@ -317,7 +334,6 @@ function BotStrip({
 type DetailState =
   { status: 'loading' } | { status: 'ready'; detail: ItemDetail } | { status: 'failed'; reason: string }
 
-/** Past this many characters the description folds under "Details", so the decision stays on screen. */
 const LONG_DESCRIPTION = 480
 const HISTORY_SHOWN = 5
 
@@ -360,7 +376,6 @@ function Markdown({ source }: { source: string }) {
   </div>`
 }
 
-/** A fold with its label and a count, as the groups have: closed until the person opens it. */
 function Fold({
   label,
   note,
@@ -384,15 +399,9 @@ function Fold({
   </section>`
 }
 
-/** The pull requests a card lists before folding the rest behind a count. */
 const PRS_SHOWN = 5
 const PR_ICONS = { open: 'pr', draft: 'prDraft', merged: 'prMerged', closed: 'prClosed' } as const
 
-/**
- * The pull requests linked to the item, as Orca lists an item's links: a state glyph, the title or
- * "PR #n", the repository named once when they share one, CI only where it can still change. What
- * needs a look comes first; past five, the rest folds behind a count. Each opens on GitHub.
- */
 function PullRequests({ prs }: { prs: LinkedPr[] }) {
   const [all, setAll] = useState(false)
   if (!prs.length) return null
@@ -432,10 +441,6 @@ function PullRequests({ prs }: { prs: LinkedPr[] }) {
   </section>`
 }
 
-/**
- * Sets the item aside until a later morning, or brings it back; a snooze made in Orca is only
- * shown. A quiet action beside the answer, never its equal: its menu names each day and hour.
- */
 function Snooze({
   item,
   local,
@@ -445,7 +450,6 @@ function Snooze({
   item: BotItem
   local: boolean
   onSnooze: (until: number | null) => void
-  /** An icon in the card's corner, its words in its tooltip; the menu opens towards the card. */
   compact?: boolean
 }) {
   const [open, setOpen] = useState(false)
@@ -536,12 +540,12 @@ function Snooze({
   </span>`
 }
 
-/** The detail's first line after the bot's name: what the bot does with the card now. */
 function waitLine(item: BotItem): string {
   const line = t().panel.waitLine
   if (item.status === 'needs_you') return line.needsYou
   if (item.status === 'waiting') return item.answeredAt ? line.answered : line.waiting
   if (item.status === 'in_progress') return line.working
+  if (item.status === 'done') return line.done
   return line.planned
 }
 
@@ -556,23 +560,22 @@ function Detail({
   answers,
   onAnswer,
   onUndo,
-  folds = []
+  folds = [],
+  compact = false
 }: {
   item: BotItem
-  /** The group whose room the item was raised in, by name. */
   room: string | null
   state: DetailState | undefined
   openNote: string | null
-  /** The answer given from this panel, while it waits out its undo delay, leaves, or is refused. */
   quick: QuickState | undefined
   answers: Answer[] | undefined
   onAnswer: (answers: Answer[]) => void
   onUndo: () => void
   folds?: FocusRequest['open']
+  compact?: boolean
 }) {
   const strings = t().panel
   const [explained, setExplained] = useState(false)
-  // "Read more" only when three lines really cut the text, measured once it is drawn
   const clampRef = useRef<HTMLDivElement | null>(null)
   const [clipped, setClipped] = useState(false)
   useEffect(() => {
@@ -584,11 +587,9 @@ function Detail({
   const [historyAll, setHistoryAll] = useState(false)
   const now = Date.now()
   const decisions = state?.status === 'ready' ? state.detail.decisions : []
-  // the answer, once given, belongs to the panel: it leaves after the undo delay even if this card folds
   const given = quick !== undefined && typeof quick === 'string'
   const failed = quick !== undefined && typeof quick !== 'string' ? quick.error : null
   const canAnswer = item.status === 'needs_you' && decisions.length > 0 && !given
-  // per question, the reply held for it, picked or typed; the rest stays open
   const [held, setHeld] = useState<Record<number, string>>(() =>
     Object.fromEntries(
       (answers ?? []).flatMap((answer) => {
@@ -604,14 +605,12 @@ function Detail({
       return answers.find((answer) => answer.question === plainText(decisions[index]!.question))?.reply
     return held[index]
   }
-  // one question at a time, as Orca steps them: the first without a reply, or the one reopened to change it
   const open = canAnswer ? (reopened ?? decisions.findIndex((_, index) => held[index] === undefined)) : -1
   const openIndex = open >= 0 ? open : null
   const answersOf = (replies: Record<number, string>): Answer[] =>
     decisions.flatMap((decision, index) =>
       replies[index] ? [{ question: plainText(decision.question), reply: replies[index]! }] : []
     )
-  // after a pick the keyboard lands on what comes next: the next question, or Undo once all is answered
   const rootRef = useRef<HTMLDivElement | null>(null)
   const [focusNext, setFocusNext] = useState<'open' | 'undo' | null>(null)
   useEffect(() => {
@@ -630,7 +629,6 @@ function Detail({
     setHeld(next)
     setTyped((all) => ({ ...all, [index]: '' }))
     setReopened(null)
-    // the last open question answered: the whole answer leaves, with a few seconds to take it back
     if (decisions.every((_, at) => next[at] !== undefined)) {
       onAnswer(answersOf(next))
       setFocusNext('undo')
@@ -649,7 +647,6 @@ function Detail({
   }
   function undo(): void {
     onUndo()
-    // all answered, the last one reopens; sent early, the first left open does
     setReopened(decisions.every((_, index) => held[index] !== undefined) ? decisions.length - 1 : null)
     setFocusNext('open')
   }
@@ -672,7 +669,6 @@ function Detail({
         holdOwn(index)
       }}
     />`
-  // the digits answer the open question, as the keycaps beside its replies promise; the next digit writes your own
   const latestAsk = useRef({ decisions, openIndex, hold })
   latestAsk.current = { decisions, openIndex, hold }
   useEffect(() => {
@@ -681,7 +677,7 @@ function Detail({
       const target = event.target as HTMLElement
       if (at === null || event.defaultPrevented || event.repeat) return
       if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || !/^[1-9]$/.test(event.key)) return
-      if (target.closest('input, textarea, select, [role="menu"]')) return
+      if (target.closest('input, textarea, select, [role="menu"], [role="dialog"]')) return
       const digit = Number(event.key)
       const replies = shownReplies(asked[at]!.replies)
       if (!replies.length) return
@@ -696,9 +692,7 @@ function Detail({
   }, [])
   const heldCount = Object.keys(held).length
   const pendingLabel = (answers ?? []).map((answer) => answer.reply).join(', ')
-  // several replies are already listed above it: the line only says they are leaving
   const leaves = (answers?.length ?? 0) > 1 ? strings.answersLeave : strings.answerLeaves(pendingLabel)
-  // no Send button: the last pick is the answer; Undo stands in its place while it waits
   const submit =
     quick === 'pending'
       ? html`<p class="pending">
@@ -712,7 +706,6 @@ function Detail({
           : canAnswer && decisions.length > 1 && heldCount > 0 && openIndex !== null && reopened === null
             ? html`<button class="quiet" onClick=${() => onAnswer(answersOf(held))}>${strings.sendNow}</button>`
             : null
-  // opening the chat and setting the card aside live in its corner, beside its age: the row under it is the answer's
   const actions = submit ? html`<div class="actions">${submit}</div>` : null
   const sentNote =
     quick === 'sent'
@@ -721,22 +714,21 @@ function Detail({
         ? html`<p class="note error" role="alert">${failed}</p>`
         : null
   if (!state || state.status === 'loading')
-    return html`<div class="detail">
+    return html`<div class=${`detail${compact ? ' card-detail' : ''}`}>
       <div class="skeleton small" role="status" aria-label=${strings.loadingItem}></div>
       ${actions}
     </div>`
   if (state.status === 'failed')
-    return html`<div class="detail">
+    return html`<div class=${`detail${compact ? ' card-detail' : ''}`}>
       <p class="note error" role="alert">${strings.unreadableContent(state.reason)}</p>
       ${actions}
     </div>`
   const { detail } = state
   const asks = detail.decisions.length > 0
   const longDescription = (detail.description?.length ?? 0) > LONG_DESCRIPTION
-  // with an explanation above, the description folds even when short: the same facts are not shown twice
   const showDescription = descriptionOpen ?? (!longDescription && !detail.explanation)
   const history = historyAll ? detail.history : detail.history.slice(0, HISTORY_SHOWN)
-  return html`<div class="detail" ref=${rootRef}>
+  return html`<div class=${`detail${compact ? ' card-detail' : ''}`} ref=${rootRef}>
     <p class="visually-hidden" role="status" aria-live="polite">
       ${quick === 'pending' ? leaves : quick === 'sent' ? strings.sentTo(item.bot) : ''}
     </p>
@@ -752,7 +744,6 @@ function Detail({
               const number = several ? html`<span class="q-n tabular">${index + 1}.</span>` : null
               const reply = replyAt(index)
               const isOpen = index === openIndex
-              // an answered question folds to one line, and stays one press away from a change
               if (!isOpen && reply !== undefined)
                 return html`<div class="answered-line">
                   ${
@@ -770,7 +761,6 @@ function Detail({
                         </p>`
                   }
                 </div>`
-              // a question still to come, or left without an answer, waits as one muted line
               if (!isOpen && (canAnswer || given))
                 return html`<p class="upcoming">${number}${plainText(decision.question)}</p>`
               const keyClass = `k tabular${isOpen ? ' key' : ''}`
@@ -913,6 +903,27 @@ function Detail({
   </div>`
 }
 
+function itemChip(item: BotItem, now: number, expanded: boolean): { text: string; tone: string; title: string } | null {
+  const strings = t().panel
+  const lead = [...item.prs].sort((a, b) => prSummary(a).rank - prSummary(b).rank)[0]
+  const leadSummary = lead ? prSummary(lead) : null
+  const prChip =
+    lead && leadSummary && !expanded
+      ? {
+          tone: leadSummary.tone,
+          text: `PR ${leadSummary.label}${item.prs.length > 1 ? ` +${item.prs.length - 1}` : ''}`
+        }
+      : null
+  const dueChip = item.deadline ? { tone: item.deadline.overdue ? 'overdue' : '', text: item.deadline.label } : null
+  const title = [dueChip?.text, ...item.prs.map((pr) => strings.prOf(`${pr.repo}#${pr.number}`, prSummary(pr).label))]
+    .filter(Boolean)
+    .join('\n')
+  if (isSnoozed(item, now))
+    return expanded ? null : { tone: '', text: strings.snoozedUntil(dayLabel(item.snoozedUntil!)), title }
+  const chip = dueChip?.tone === 'overdue' ? dueChip : prChip?.tone === 'danger' ? prChip : (dueChip ?? prChip)
+  return chip ? { ...chip, title } : null
+}
+
 function Row({
   item,
   room,
@@ -936,7 +947,6 @@ function Row({
   onUndo
 }: {
   item: BotItem
-  /** The group whose room the item was raised in, by name. */
   room: string | null
   avatar: string | null
   now: number
@@ -957,17 +967,15 @@ function Row({
   onAnswer: (answers: Answer[]) => void
   onUndo: () => void
 }) {
-  // what waits on you gets a bar under the row, shown on hover or keyboard focus: one card moves at a time
   const triage = !expanded && item.status === 'needs_you' && !isSnoozed(item, now)
   const ask = askOf(item)
-  // the pull request that most needs a look stands for all of them on the row
-  const lead = [...item.prs].sort((a, b) => prSummary(a).rank - prSummary(b).rank)[0]
-  const leadSummary = lead ? prSummary(lead) : null
   const strings = t().panel
   const by = showBot ? (room ? strings.inGroup(item.bot, room) : item.bot) : room
+  const timeStamp = item.status === 'done' ? (item.closedAt ?? item.updatedAt ?? item.createdAt) : item.createdAt
+  const chip = itemChip(item, now, expanded)
   return html`<li
     id=${`item-${item.number}`}
-    class=${[expanded ? 'expanded' : triage ? 'triage' : '', selected ? 'selected' : ''].join(' ').trim()}
+    class=${[expanded ? 'expanded' : triage ? 'triage' : '', selected ? 'selected' : '', item.status === 'done' ? 'done-item' : ''].join(' ').trim()}
   >
     <button
       class="item"
@@ -993,33 +1001,8 @@ function Row({
         }
       </span>
       <span class="side">
-        <span class="age tabular">${whenLabel(item.createdAt, now)}</span>
-        ${(() => {
-          // one chip under the age, so a row is never taller than its two lines of text: the one that
-          // most needs a look wins, and both stay in its tooltip and in the unfolded card
-          const prChip =
-            lead && leadSummary && !expanded
-              ? {
-                  tone: leadSummary.tone,
-                  text: `PR ${leadSummary.label}${item.prs.length > 1 ? ` +${item.prs.length - 1}` : ''}`
-                }
-              : null
-          const dueChip = item.deadline
-            ? { tone: item.deadline.overdue ? 'overdue' : '', text: item.deadline.label }
-            : null
-          const title = [
-            dueChip?.text,
-            ...item.prs.map((pr) => strings.prOf(`${pr.repo}#${pr.number}`, prSummary(pr).label))
-          ]
-            .filter(Boolean)
-            .join('\n')
-          if (isSnoozed(item, now))
-            return expanded
-              ? null
-              : html`<span class="chip">${strings.snoozedUntil(dayLabel(item.snoozedUntil!))}</span>`
-          const chip = dueChip?.tone === 'overdue' ? dueChip : prChip?.tone === 'danger' ? prChip : (dueChip ?? prChip)
-          return chip ? html`<span class=${`chip ${chip.tone}`.trim()} title=${title}>${chip.text}</span>` : null
-        })()}
+        <span class="age tabular">${whenLabel(timeStamp, now)}</span>
+        ${chip ? html`<span class=${`chip ${chip.tone}`.trim()} title=${chip.title}>${chip.text}</span>` : null}
       </span>
     </button>
     ${
@@ -1038,7 +1021,7 @@ function Row({
                 : null
             }
             ${
-              // setting aside is for what waits on you, and not once it is answered
+              item.status !== 'done' &&
               (item.status === 'needs_you' || isSnoozed(item, now)) &&
               (quick === undefined || typeof quick !== 'string')
                 ? html`<${Snooze} item=${item} local=${snoozedHere} onSnooze=${onSnooze} compact=${true} />`
@@ -1116,7 +1099,194 @@ function Row({
   </li>`
 }
 
-/** An answer given from the panel: waiting out its undo delay, under way, gone, or refused with why. */
+/** Card representation for Kanban and Swimlanes columns, with identical inline triage, replies, PRs, and snooze. */
+function KanbanCard({
+  item,
+  room,
+  avatar,
+  laneTag,
+  now,
+  expanded,
+  detail,
+  openNote,
+  folds,
+  snoozedHere,
+  fresh,
+  quick,
+  answers,
+  selected,
+  onToggle,
+  onOpenChat,
+  onSnooze,
+  onQuick,
+  onAnswer,
+  onUndo
+}: {
+  item: BotItem
+  room: string | null
+  avatar: string | null
+  laneTag?: { name: string; color: string } | null
+  now: number
+  expanded: boolean
+  detail: DetailState | undefined
+  openNote: string | null
+  folds: { open: FocusRequest['open']; seq: number } | null
+  snoozedHere: boolean
+  fresh: boolean
+  quick: QuickState | undefined
+  answers: Answer[] | undefined
+  selected: boolean
+  onToggle: () => void
+  onOpenChat: () => void
+  onSnooze: (until: number | null) => void
+  onQuick: () => void
+  onAnswer: (answers: Answer[]) => void
+  onUndo: () => void
+}) {
+  const triage = !expanded && item.status === 'needs_you' && !isSnoozed(item, now)
+  const ask = askOf(item)
+  const strings = t().panel
+  const timeStamp = item.status === 'done' ? (item.closedAt ?? item.updatedAt ?? item.createdAt) : item.createdAt
+  const chip = itemChip(item, now, expanded)
+
+  return html`<li
+    id=${`item-${item.number}`}
+    class=${[
+      'kcard',
+      `st-${item.status}`,
+      expanded ? 'expanded' : '',
+      triage ? 'triage' : '',
+      selected ? 'selected' : ''
+    ]
+      .filter(Boolean)
+      .join(' ')}
+  >
+    <button
+      class="item kcard-btn"
+      data-number=${item.number}
+      aria-expanded=${expanded}
+      title=${`${item.number} ${item.title}${ask ? `\n${ask}` : ''}`}
+      onClick=${onToggle}
+    >
+      <div class="kcard-top">
+        <${Avatar} name=${item.bot} src=${avatar} size=${20} />
+        <span class="kcard-bot clamp1">${room ? strings.inGroup(item.bot, room) : item.bot}</span>
+        <span class="age tabular">${whenLabel(timeStamp, now)}</span>
+      </div>
+      <div class=${`kcard-title${expanded ? '' : ' clamp2'}`}>
+        ${fresh ? html`<span class="fresh" title=${strings.newSince}><span class="visually-hidden">${strings.newPrefix}</span></span>` : null}
+        <span class="number tabular">#${item.number}</span>${item.title}
+      </div>
+      ${!expanded && ask ? html`<p class="kcard-ask clamp2">${ask}</p>` : null}
+      ${
+        !expanded && (chip || laneTag || item.status === 'done')
+          ? html`<div class="kcard-meta">
+              ${laneTag ? html`<span class=${`lane-tag lane-c-${laneTag.color}`}>${laneTag.name}</span>` : null}
+              ${chip ? html`<span class=${`chip ${chip.tone}`.trim()} title=${chip.title}>${chip.text}</span>` : null}
+              ${
+                item.status === 'done'
+                  ? html`<span class="chip success">${strings.completedAt(whenLabel(timeStamp, now))}</span>`
+                  : null
+              }
+            </div>`
+          : null
+      }
+    </button>
+    ${
+      expanded
+        ? html`<div class="cardbar kcard-bar">
+            ${
+              item.chatId
+                ? html`<button
+                    class="icon-button small"
+                    onClick=${onOpenChat}
+                    title=${strings.openChat}
+                    aria-label=${room ? strings.openGroupChat(room) : strings.openChatOf(item.bot)}
+                  >
+                    <${Icon} name="chat" size=${14} />
+                  </button>`
+                : null
+            }
+            ${
+              item.status !== 'done' &&
+              (item.status === 'needs_you' || isSnoozed(item, now)) &&
+              (quick === undefined || typeof quick !== 'string')
+                ? html`<${Snooze} item=${item} local=${snoozedHere} onSnooze=${onSnooze} compact=${true} />`
+                : null
+            }
+          </div>`
+        : null
+    }
+    ${
+      triage
+        ? html`<div class=${`quickbar kcard-quick${quick ? ' active' : ''}`}>
+            ${
+              quick === 'pending'
+                ? html`<button
+                    class="icon-button small undo"
+                    onClick=${onUndo}
+                    title=${strings.undoTitle(answers?.map((answer) => answer.reply).join(', ') ?? '')}
+                    aria-label=${strings.undoLabel(answers?.map((answer) => answer.reply).join(', ') ?? '')}
+                  >
+                    ${strings.undo}
+                  </button>`
+                : quick === 'sending'
+                  ? html`<span class="quick-note" role="status" aria-label=${strings.sendingNow}>…</span>`
+                  : quick === 'sent'
+                    ? html`<span class="quick-note sent" role="status" aria-label=${strings.sentShort(item.bot)}
+                        ><${Icon} name="check" size=${14}
+                      /></span>`
+                    : html`${
+                          quick
+                            ? html`<span
+                                class="quick-note error"
+                                role="alert"
+                                title=${(quick as { error: string }).error}
+                                >!</span
+                              >`
+                            : item.quickReply
+                              ? html`<button
+                                  class="icon-button small send"
+                                  onClick=${onQuick}
+                                  data-tip=${strings.replyTip(item.quickReply.label, item.bot)}
+                                  aria-label=${strings.replyLabel(item.quickReply.label, item.bot)}
+                                >
+                                  <${Icon} name="check" size=${14} />
+                                </button>`
+                              : null
+                        }
+                        <button
+                          class="icon-button small"
+                          onClick=${() => onSnooze(snoozeChoices(Date.now())[0]!.until)}
+                          title=${strings.snoozeTomorrowKey}
+                          aria-label=${strings.snoozeTomorrow}
+                        >
+                          <${Icon} name="clock" size=${14} />
+                        </button>`
+            }
+          </div>`
+        : null
+    }
+    ${
+      expanded
+        ? html`<${Detail}
+            key=${folds?.seq ?? 0}
+            item=${item}
+            room=${room}
+            state=${detail}
+            openNote=${openNote}
+            quick=${quick}
+            answers=${answers}
+            onAnswer=${onAnswer}
+            onUndo=${onUndo}
+            folds=${folds?.open ?? []}
+            compact=${true}
+          />`
+        : null
+    }
+  </li>`
+}
+
 type QuickState = 'pending' | 'sending' | 'sent' | { error: string }
 type Answer = { question: string; reply: string }
 
@@ -1199,10 +1369,23 @@ function Group({
     }
   </section>`
 }
+
 const toggle = (list: GroupKey[], status: GroupKey) =>
   list.includes(status) ? list.filter((s) => s !== status) : [...list, status]
 
-export function App() {
+const VALID_MODES = new Set<ViewMode>(['inbox', 'kanban', 'swimlanes'])
+
+export function App({
+  surface = 'panel',
+  defaultView = 'kanban',
+  initialShowDone,
+  onSurfaceStateChange
+}: {
+  surface?: 'panel' | 'editor'
+  defaultView?: ViewMode
+  initialShowDone?: boolean
+  onSurfaceStateChange?: (next: { view: ViewMode; showDone: boolean }) => void
+}) {
   const [board, setBoard] = useState<Board | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -1213,30 +1396,112 @@ export function App() {
   const [details, setDetails] = useState<Record<number, DetailState>>({})
   const [openNote, setOpenNote] = useState<{ number: number; text: string } | null>(null)
 
+  // View mode, Done toggle, swimlanes configuration, and collapsed swimlanes
+  const [viewMode, setViewMode] = useState<ViewMode>(defaultView)
+  const [showDone, setShowDone] = useState<boolean>(initialShowDone ?? surface === 'editor')
+  const [customLanes, setCustomLanes] = useState<SwimlaneConfig[]>([])
+  const [lastSettingJson, setLastSettingJson] = useState<string>('')
+  const [swimlaneSettingError, setSwimlaneSettingError] = useState<string | null>(null)
+  const [modalOpen, setModalOpen] = useState(false)
+  const [collapsedLanes, setCollapsedLanes] = useState<Record<string, boolean>>({})
+  const [snoozedShelfOpen, setSnoozedShelfOpen] = useState(false)
+
+  // Sync external `.pmoboard` doc updates when running inside custom editor
+  useEffect(() => {
+    if (surface !== 'editor') return
+    if (VALID_MODES.has(defaultView)) setViewMode(defaultView)
+    if (typeof initialShowDone === 'boolean') setShowDone(initialShowDone)
+  }, [surface, defaultView, initialShowDone])
+
+  // Load persisted panel view preferences (panel surface only; editor stores them in `.pmoboard`)
+  useEffect(() => {
+    if (surface !== 'panel') return
+    orca.host
+      .call('storage.get', { key: UI_STATE_KEY })
+      .then((stored) => {
+        const val = stored.value as { view?: unknown; showDone?: unknown } | null
+        if (val && typeof val === 'object') {
+          if (typeof val.view === 'string' && VALID_MODES.has(val.view as ViewMode)) setViewMode(val.view as ViewMode)
+          if (typeof val.showDone === 'boolean') setShowDone(val.showDone)
+        }
+      })
+      .catch(() => undefined)
+  }, [surface])
+
+  const changeViewMode = (next: ViewMode) => {
+    setViewMode(next)
+    if (surface === 'editor') onSurfaceStateChange?.({ view: next, showDone })
+    else
+      void orca.host.call('storage.set', { key: UI_STATE_KEY, value: { view: next, showDone } }).catch(() => undefined)
+  }
+
+  const toggleShowDone = () => {
+    const next = !showDone
+    setShowDone(next)
+    if (surface === 'editor') onSurfaceStateChange?.({ view: viewMode, showDone: next })
+    else
+      void orca.host
+        .call('storage.set', { key: UI_STATE_KEY, value: { view: viewMode, showDone: next } })
+        .catch(() => undefined)
+  }
+
+  // Load and sync swimlanes from `orca.storage` + `swimlanesJson` plugin setting
+  const syncSwimlanes = async () => {
+    const [storedRes, settingVal] = await Promise.all([
+      orca.host.call('storage.get', { key: SWIMLANES_KEY }).catch(() => ({ value: null })),
+      orca.settings.get('swimlanesJson').catch(() => '')
+    ])
+    const resolved = resolveSwimlanesState(storedRes.value, settingVal)
+    setCustomLanes(resolved.lanes)
+    setLastSettingJson(resolved.lastSettingJson)
+    setSwimlaneSettingError(resolved.settingError)
+    if (resolved.shouldPersist) {
+      const payload: StoredSwimlanes = { lanes: resolved.lanes, lastSettingJson: resolved.lastSettingJson }
+      void orca.host.call('storage.set', { key: SWIMLANES_KEY, value: payload }).catch(() => undefined)
+    }
+  }
+
+  useEffect(() => {
+    void syncSwimlanes()
+    const subSettings = orca.settings.onDidChange(() => void syncSwimlanes())
+    const subStorage = orca.storage?.onDidChange?.(({ key }: { key: string }) => {
+      if (key === SWIMLANES_KEY) void syncSwimlanes()
+    })
+    return () => {
+      subSettings?.dispose?.()
+      subStorage?.dispose?.()
+    }
+  }, [])
+
+  const saveSwimlanes = (next: SwimlaneConfig[]) => {
+    setCustomLanes(next)
+    setSwimlaneSettingError(null)
+    const payload: StoredSwimlanes = { lanes: next, lastSettingJson }
+    void orca.host.call('storage.set', { key: SWIMLANES_KEY, value: payload }).catch(() => undefined)
+  }
+
   const retry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
-  /** A worker that restarts (an update, a reload) drops the first read: retried a few times, quickly. */
-  async function refresh(attempt = 0): Promise<void> {
+  async function refresh(attempt = 0, force = false): Promise<void> {
     setLoading(true)
     let retrying = false
     try {
-      setBoard(await orca.plugin.request('board.load', undefined, { timeoutMs: 45_000 }))
+      const method = force ? 'board.refresh' : 'board.load'
+      setBoard(await orca.plugin.request(method, undefined, { timeoutMs: 45_000 }))
       setDetails({})
       setError(null)
     } catch (failure) {
       if (attempt < FIRST_READ_RETRIES) {
         retrying = true
-        retry.current = setTimeout(() => void refresh(attempt + 1), RETRY_AFTER_MS)
+        retry.current = setTimeout(() => void refresh(attempt + 1, force), RETRY_AFTER_MS)
         return
       }
       setError(failure instanceof Error ? failure.message : String(failure))
     } finally {
-      // between attempts the read is still under way, so the refresh button stays busy
       if (!retrying) setLoading(false)
     }
   }
 
-  // unread: a card whose current question was never opened, answered or set aside here
   const [seen, setSeen] = useState<Record<string, string> | null>(null)
   const seenKey = (item: BotItem) => item.questionId ?? `${item.status}:${item.createdAt}`
   const isFresh = (item: BotItem) =>
@@ -1252,7 +1517,6 @@ export function App() {
       return next
     })
   }
-  // null until read; 'first' when the store never held anything, so what already waits starts read
   const [seenState, setSeenState] = useState<'loading' | 'first' | 'ready' | 'unavailable'>('loading')
   useEffect(() => {
     orca.host.call('storage.get', { key: SEEN_KEY }).then(
@@ -1262,7 +1526,6 @@ export function App() {
         setSeen(valid ? (value as Record<string, string>) : {})
         setSeenState(valid ? 'ready' : 'first')
       },
-      // without the store, nothing is marked unread rather than everything
       () => setSeenState('unavailable')
     )
   }, [])
@@ -1276,7 +1539,6 @@ export function App() {
     void orca.host.call('storage.set', { key: SEEN_KEY, value: first }).catch(() => undefined)
   }, [board, seenState])
 
-  // a reply from the row leaves after a few seconds, so a slip of the finger can still be taken back
   const [quick, setQuick] = useState<Record<string, QuickState>>({})
   const [quickAnswers, setQuickAnswers] = useState<Record<string, Answer[]>>({})
   const quickKey = (item: BotItem) => `${item.number}:${item.questionId ?? ''}`
@@ -1286,17 +1548,14 @@ export function App() {
     setAnnounce(text)
     setTimeout(() => setAnnounce((current) => (current === text ? null : current)), 6_000)
   }
-  /** The row's one gesture sends the recommended reply; the card sends what was picked for each question. */
   function quickAnswer(item: BotItem, answers?: Answer[]): void {
     const key = quickKey(item)
     const given =
       answers ?? (item.quickReply ? [{ question: item.quickReply.question, reply: item.quickReply.label }] : [])
-    // a refused answer can be sent again; one waiting or gone cannot be sent twice
     if (!given.length || (quick[key] && typeof quick[key] === 'string')) return
     markSeen(item)
     setQuickAnswers((all) => ({ ...all, [key]: given }))
     setQuick((all) => ({ ...all, [key]: 'pending' }))
-    // an unfolded card says it itself; a folded row has only this line to say so
     if (expanded !== item.number) say(t().panel.answerLeaves(given.map((answer) => answer.reply).join(', ')))
     timers.current[key] = setTimeout(() => void deliver(item, key, given), UNDO_MS)
   }
@@ -1310,14 +1569,12 @@ export function App() {
       delete next[key]
       return next
     })
-    // an unfolded card puts the keyboard back on the question itself
     if (expanded !== item.number)
       document.querySelector<HTMLButtonElement>(`button.item[data-number="${item.number}"]`)?.focus()
   }
   async function deliver(item: BotItem, key: string, answers: Answer[]): Promise<void> {
     delete timers.current[key]
     setQuick((all) => ({ ...all, [key]: 'sending' }))
-    // the card is about to leave Needs you: the keyboard goes on with the next one
     const rows = [...document.querySelectorAll<HTMLButtonElement>('button.item[data-number]')]
     const at = rows.findIndex((row) => row.dataset.number === String(item.number))
     const hadFocus = at >= 0 && rows[at]!.closest('li')?.contains(document.activeElement)
@@ -1332,7 +1589,6 @@ export function App() {
         [key]: answer.sent ? 'sent' : { error: answer.reason ?? t().panel.notSent }
       }))
       if (answer.sent) {
-        // an unfolded card says it is sent itself
         if (latest.current.expanded !== item.number)
           say(
             t().panel.quickSent(
@@ -1375,18 +1631,24 @@ export function App() {
     }
   }
 
+  async function openWorkspace(workspaceId: string, host: string | null): Promise<void> {
+    try {
+      await orca.plugin.request('workspace.open', { workspaceId, host })
+    } catch {
+      // ignore unavailable workspaces
+    }
+  }
+
   async function snooze(item: BotItem, until: number | null): Promise<void> {
     if (until !== null) markSeen(item)
     try {
       setBoard(await orca.plugin.request('item.snooze', { number: item.number, until }))
-      // set aside, it leaves its group: fold it rather than follow it to Snoozed
       if (until !== null) setExpanded(null)
     } catch (failure) {
       setOpenNote({ number: item.number, text: failure instanceof Error ? failure.message : String(failure) })
     }
   }
 
-  // an answered card moves to Waiting: its group opens so the card stays in sight, still unfolded
   useEffect(() => {
     if (expanded === null || !board) return
     const item = board.items.find((candidate) => candidate.number === expanded)
@@ -1394,13 +1656,11 @@ export function App() {
     setOpen((list) => (list.includes(item.status) ? list : [...list, item.status]))
   }, [board])
 
-  // the worker reads the bots on its own and says when what they show changed
   useEffect(() => {
     const subscription = orca.plugin.on('board.changed', (next) => setBoard(next))
     return () => subscription.dispose()
   }, [])
 
-  // an item another surface asked to show: unfolded once the board holds it
   const [focus, setFocus] = useState<FocusRequest | null>(null)
   const [foldsOpen, setFoldsOpen] = useState<{ number: number; open: FocusRequest['open']; seq: number } | null>(null)
   useEffect(() => {
@@ -1409,8 +1669,8 @@ export function App() {
   }, [])
   useEffect(() => {
     if (focus === null || !board) return
-    const item = board.items.find((candidate) => candidate.number === focus.number)
-    // an item no longer open is dropped rather than unfolded on a later refresh
+    const allItems = [...board.items, ...(board.doneItems ?? [])]
+    const item = allItems.find((candidate) => candidate.number === focus.number)
     if (!item) return setFocus(null)
     setFoldsOpen({ number: item.number, open: focus.open ?? [], seq: Date.now() })
     setFocus(null)
@@ -1418,7 +1678,7 @@ export function App() {
     const key: GroupKey = isSnoozed(item, Date.now()) ? 'snoozed' : item.status
     setOpen((list) => (list.includes(key) ? list : [...list, key]))
     setUncapped((list) => (list.includes(key) ? list : [...list, key]))
-    // unfold: false only selects the card, as J and K do, so its triage bar shows
+    if (item.status === 'done') setShowDone(true)
     if (focus.unfold === false) {
       setSelected(item.number)
       setTimeout(
@@ -1443,26 +1703,44 @@ export function App() {
   }, [])
 
   const view = useMemo(
-    () => (board ? buildView(board, { ...scope, open, uncapped }) : null),
-    [board, scope, open, uncapped]
+    () => (board ? buildView(board, { ...scope, open, uncapped, includeDone: showDone }) : null),
+    [board, scope, open, uncapped, showDone]
   )
 
-  // the keyboard walks the rows on screen, top to bottom; a row's own keys act on the selected card
+  const kanban = useMemo(
+    () => (board ? buildKanbanView(board, { bot: view?.bot ?? null, group: view?.team ?? null }, showDone) : null),
+    [board, view?.bot, view?.team, showDone]
+  )
+
+  const swimlanesView = useMemo(
+    () =>
+      board
+        ? buildSwimlanesView(board, { bot: view?.bot ?? null, group: view?.team ?? null }, customLanes, showDone)
+        : null,
+    [board, view?.bot, view?.team, customLanes, showDone]
+  )
+
   const [keysShown, setKeysShown] = useState(false)
-  // the card J and K reached: Enter sends only there, never on a card focused by a click or Tab
   const [selected, setSelected] = useState<number | null>(null)
-  const latest = useRef({ view, board, expanded, selected })
-  latest.current = { view, board, expanded, selected }
+  const latest = useRef({ view, board, expanded, selected, modalOpen })
+  latest.current = { view, board, expanded, selected, modalOpen }
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (latest.current.modalOpen) return
       const target = event.target as HTMLElement
-      if (event.metaKey || event.ctrlKey || event.altKey || target.closest('input, textarea, select, [role="menu"]'))
+      if (
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        target.closest('input, textarea, select, [role="menu"], [role="dialog"]')
+      )
         return
       const rows = [...document.querySelectorAll<HTMLButtonElement>('button.item[data-number]')]
       const own = target.closest('li')?.querySelector<HTMLButtonElement>('button.item[data-number]')
       const at = own ? rows.indexOf(own) : -1
-      const { board: current, expanded: open, selected: picked } = latest.current
-      const item = at >= 0 ? current?.items.find((one) => String(one.number) === rows[at]!.dataset.number) : undefined
+      const { board: current, expanded: openNum, selected: picked } = latest.current
+      const allItems = [...(current?.items ?? []), ...(current?.doneItems ?? [])]
+      const item = at >= 0 ? allItems.find((one) => String(one.number) === rows[at]!.dataset.number) : undefined
       const move = (step: number) => {
         const next = rows[at < 0 ? (step > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + step))]
         if (!next) return
@@ -1471,22 +1749,20 @@ export function App() {
         setSelected(Number(next.dataset.number))
       }
       const key = event.key.length === 1 ? event.key.toLowerCase() : event.key
-      // arrows scroll the panel as usual until a card has the focus; J and K start from the top
       if (key === 'j' || (key === 'ArrowDown' && at >= 0)) move(1)
       else if (key === 'k' || (key === 'ArrowUp' && at >= 0)) move(-1)
       else if (key === '?') setKeysShown((shown) => !shown)
       else if (key === 'Escape' && keysShown) setKeysShown(false)
       else if (!item) return
-      else if (key === 'Enter' && !event.repeat && picked === item.number && open !== item.number && item.quickReply)
+      else if (key === 'Enter' && !event.repeat && picked === item.number && openNum !== item.number && item.quickReply)
         quickAnswer(item)
-      else if (key === 'ArrowRight' && open !== item.number) void toggleItem(item)
-      else if ((key === 'ArrowLeft' || key === 'Escape') && open === item.number) void toggleItem(item)
+      else if (key === 'ArrowRight' && openNum !== item.number) void toggleItem(item)
+      else if ((key === 'ArrowLeft' || key === 'Escape') && openNum === item.number) void toggleItem(item)
       else if (key === 'r' && item.status === 'needs_you') void snooze(item, snoozeChoices(Date.now())[0]!.until)
       else if (key === 'c' && item.chatId) void openChat(item)
       else return
       event.preventDefault()
     }
-    // a click elsewhere ends the keyboard selection, so Enter goes back to unfolding
     const onPointer = () => setSelected(null)
     document.addEventListener('keydown', onKey)
     document.addEventListener('pointerdown', onPointer)
@@ -1503,13 +1779,13 @@ export function App() {
     title=${strings.refresh}
     aria-disabled=${loading}
     aria-busy=${loading}
-    onClick=${() => !loading && void refresh(FIRST_READ_RETRIES)}
+    onClick=${() => !loading && void refresh(FIRST_READ_RETRIES, true)}
   >
     <${Icon} name="refresh" spin=${loading} />
   </button>`
 
-  if (!board || !view) {
-    return html`<main>
+  if (!board || !view || !kanban || !swimlanesView) {
+    return html`<main class=${surface === 'editor' ? 'wide-main' : ''}>
       <div class="header">
         <div style="flex:1">
           <p class="headline">${strings.title}</p>
@@ -1528,8 +1804,111 @@ export function App() {
   }
 
   const fresh = board.items.filter((item) => isFresh(item) && !isSnoozed(item, board.loadedAt))
+  const needsYouTotal = board.items.filter(
+    (item) => item.status === 'needs_you' && !isSnoozed(item, board.loadedAt)
+  ).length
+  const doneWindowDays = board.doneWindowDays ?? 0
+  const doneTotal = (board.doneItems ?? []).length
   const scopeName = view.bot ?? view.teams.find((team) => team.id === view.team)?.name ?? null
-  return html`<main>
+  const discoveredBots = allDiscoveredBots(board)
+
+  const rowActions: RowActions = {
+    expanded,
+    details,
+    openNote,
+    foldsOpen,
+    fresh: isFresh,
+    quick: (item: BotItem) => quick[quickKey(item)],
+    answers: (item: BotItem) => quickAnswers[quickKey(item)],
+    onQuick: quickAnswer,
+    onUndo: undoQuick,
+    selected,
+    onToggle: toggleItem,
+    onOpenChat: openChat,
+    onSnooze: snooze
+  }
+
+  const laneTagFor = (item: BotItem): { name: string; color: string } | null => {
+    if (!customLanes.length) return null
+    const id = matchSwimlane(item, customLanes)
+    const found = id ? customLanes.find((lane) => lane.id === id) : undefined
+    return found ? { name: found.name, color: found.color ?? 'slate' } : null
+  }
+
+  const renderCard = (item: BotItem, includeLaneTag: boolean) =>
+    html`<${KanbanCard}
+      key=${item.number}
+      item=${item}
+      room=${board.groups.find((entry) => entry.id === item.groupId)?.name ?? null}
+      avatar=${board.avatars[item.bot] ?? null}
+      laneTag=${includeLaneTag ? laneTagFor(item) : null}
+      now=${board.loadedAt}
+      expanded=${rowActions.expanded === item.number}
+      detail=${rowActions.details[item.number]}
+      openNote=${rowActions.openNote?.number === item.number ? rowActions.openNote.text : null}
+      folds=${rowActions.foldsOpen?.number === item.number ? rowActions.foldsOpen : null}
+      snoozedHere=${board.snoozedHere.includes(item.number)}
+      fresh=${rowActions.fresh(item)}
+      quick=${rowActions.quick(item)}
+      answers=${rowActions.answers(item)}
+      selected=${rowActions.selected === item.number}
+      onToggle=${() => rowActions.onToggle(item)}
+      onOpenChat=${() => rowActions.onOpenChat(item)}
+      onSnooze=${(until: number | null) => rowActions.onSnooze(item, until)}
+      onQuick=${() => rowActions.onQuick(item)}
+      onAnswer=${(answers: Answer[]) => rowActions.onQuick(item, answers)}
+      onUndo=${() => rowActions.onUndo(item)}
+    />`
+
+  const renderSnoozedShelf = (snoozed: BotItem[]) =>
+    snoozed.length
+      ? html`<section class="snoozed-shelf">
+          <button
+            class="group-head"
+            aria-expanded=${snoozedShelfOpen}
+            onClick=${() => setSnoozedShelfOpen(!snoozedShelfOpen)}
+          >
+            <span class="chevron"><${Icon} name="chevron" size=${12} /></span>
+            <${StatusRing} status="snoozed" />
+            <span class="group-label">${t().snoozedGroup}</span>
+            <span class="group-count tabular">${snoozed.length}</span>
+          </button>
+          ${
+            snoozedShelfOpen
+              ? html`<ul class="rows">
+                  ${snoozed.map(
+                    (item) =>
+                      html`<${Row}
+                        key=${item.number}
+                        item=${item}
+                        room=${board.groups.find((entry) => entry.id === item.groupId)?.name ?? null}
+                        avatar=${board.avatars[item.bot] ?? null}
+                        now=${board.loadedAt}
+                        showBot=${view.bot === null}
+                        expanded=${rowActions.expanded === item.number}
+                        detail=${rowActions.details[item.number]}
+                        openNote=${rowActions.openNote?.number === item.number ? rowActions.openNote.text : null}
+                        folds=${rowActions.foldsOpen?.number === item.number ? rowActions.foldsOpen : null}
+                        snoozedHere=${board.snoozedHere.includes(item.number)}
+                        fresh=${false}
+                        quick=${rowActions.quick(item)}
+                        answers=${rowActions.answers(item)}
+                        selected=${rowActions.selected === item.number}
+                        onToggle=${() => rowActions.onToggle(item)}
+                        onOpenChat=${() => rowActions.onOpenChat(item)}
+                        onSnooze=${(until: number | null) => rowActions.onSnooze(item, until)}
+                        onQuick=${() => rowActions.onQuick(item)}
+                        onAnswer=${(answers: Answer[]) => rowActions.onQuick(item, answers)}
+                        onUndo=${() => rowActions.onUndo(item)}
+                      />`
+                  )}
+                </ul>`
+              : null
+          }
+        </section>`
+      : null
+
+  return html`<main class=${surface === 'editor' ? 'wide-main' : ''}>
     <div class="header">
       <div style="flex:1;min-width:0">
         <p class="headline">${view.headline ?? (scopeName ? strings.nothingFor(scopeName) : strings.nothing)}</p>
@@ -1537,6 +1916,14 @@ export function App() {
           ${fresh.length ? html`<strong class="fresh-count">${strings.unread(fresh.length)}</strong>${view.since ? ' · ' : ''}` : null}${view.since ? (fresh.length ? view.since.charAt(0).toLowerCase() + view.since.slice(1) : view.since) : fresh.length ? null : strings.carryOn}
         </p>
       </div>
+      <button
+        class=${`icon-button${customLanes.length ? ' on' : ''}`}
+        aria-label=${strings.swimlanes.configure}
+        title=${strings.swimlanes.configure}
+        onClick=${() => setModalOpen(true)}
+      >
+        <${Icon} name="sliders" />
+      </button>
       <button
         class="icon-button"
         aria-label=${strings.keysTitle}
@@ -1548,6 +1935,40 @@ export function App() {
       </button>
       ${refreshButton}
     </div>
+
+    <${HealthStrip}
+      health=${board.health}
+      needsYouCount=${needsYouTotal}
+      doneCount=${doneTotal}
+      doneWindowDays=${doneWindowDays}
+      showDone=${showDone}
+      onToggleDone=${toggleShowDone}
+      onOpenWorkspace=${openWorkspace}
+    />
+
+    <div class="toolbar">
+      <div class="view-tabs" role="tablist" aria-label=${strings.views.switcherLabel}>
+        ${(['inbox', 'kanban', 'swimlanes'] as const).map(
+          (mode) =>
+            html`<button
+              role="tab"
+              class=${`view-tab${viewMode === mode ? ' active' : ''}`}
+              aria-selected=${viewMode === mode}
+              onClick=${() => changeViewMode(mode)}
+            >
+              ${strings.views[mode]}
+            </button>`
+        )}
+      </div>
+      ${
+        viewMode === 'swimlanes'
+          ? html`<button class="quiet compact-btn" onClick=${() => setModalOpen(true)}>
+              <${Icon} name="sliders" size=${12} />${strings.swimlanes.configure}
+            </button>`
+          : null
+      }
+    </div>
+
     ${
       keysShown
         ? html`<dl class="keys" aria-label=${strings.keysTitle}>
@@ -1576,6 +1997,11 @@ export function App() {
       onPick=${setScope}
     />
     ${
+      swimlaneSettingError
+        ? html`<div class="notice danger" role="status">${strings.swimlanes.invalidSetting(swimlaneSettingError)}</div>`
+        : null
+    }
+    ${
       board.failures.length
         ? html`<div class="notice" role="status">
             <strong>${strings.partial}</strong
@@ -1585,37 +2011,148 @@ export function App() {
     }
     ${error ? html`<div class="notice danger" role="alert"><strong>${strings.refreshFailed}</strong>${error}</div>` : null}
     ${
-      view.empty
-        ? html`<div class="empty">
-            <strong>${view.empty === 'filtered' ? strings.noneFiltered : strings.nothing}</strong>
-            <span class="muted">${view.empty === 'filtered' ? strings.pickOther : strings.carryOn}</span>
-          </div>`
-        : view.groups.map(
-            (group) =>
-              html`<${Group}
-                key=${group.status}
-                group=${group}
-                board=${board}
-                showBot=${view.bot === null}
-                actions=${{
-                  expanded,
-                  details,
-                  openNote,
-                  foldsOpen,
-                  fresh: isFresh,
-                  quick: (item: BotItem) => quick[quickKey(item)],
-                  answers: (item: BotItem) => quickAnswers[quickKey(item)],
-                  onQuick: quickAnswer,
-                  onUndo: undoQuick,
-                  selected,
-                  onToggle: toggleItem,
-                  onOpenChat: openChat,
-                  onSnooze: snooze
-                }}
-                onToggle=${() => setOpen((list) => toggle(list, group.status))}
-                onMore=${() => setUncapped((list) => toggle(list, group.status))}
-              />`
-          )
+      viewMode === 'inbox'
+        ? view.empty
+          ? html`<div class="empty">
+              <strong>${view.empty === 'filtered' ? strings.noneFiltered : strings.nothing}</strong>
+              <span class="muted">${view.empty === 'filtered' ? strings.pickOther : strings.carryOn}</span>
+            </div>`
+          : view.groups.map(
+              (group) =>
+                html`<${Group}
+                  key=${group.status}
+                  group=${group}
+                  board=${board}
+                  showBot=${view.bot === null}
+                  actions=${rowActions}
+                  onToggle=${() => setOpen((list) => toggle(list, group.status))}
+                  onMore=${() => setUncapped((list) => toggle(list, group.status))}
+                />`
+            )
+        : viewMode === 'kanban'
+          ? html`<div class="kanban-board">
+                ${kanban.columns.map(
+                  (col) =>
+                    html`<section class=${`kcol kcol-${col.status}`} key=${col.status}>
+                      <header class="kcol-head">
+                        <${StatusRing} status=${col.status} />
+                        <span class="kcol-title">${col.label}</span>
+                        <span class="kcol-count tabular">${col.items.length}</span>
+                      </header>
+                      ${
+                        col.items.length
+                          ? html`<ul class="kcol-cards" aria-label=${col.label}>
+                              ${col.items.map((item) => renderCard(item, true))}
+                            </ul>`
+                          : html`<p class="kcol-empty muted">${strings.columnEmpty}</p>`
+                      }
+                    </section>`
+                )}
+              </div>
+              ${renderSnoozedShelf(kanban.snoozed)}`
+          : html`<div class="swimlanes-wrap">
+              ${
+                swimlanesView.mode === 'auto'
+                  ? html`<div class="auto-lane-bar">
+                      <span class="muted">${strings.swimlanes.autoNotice}</span>
+                      <button class="link" onClick=${() => setModalOpen(true)}>${strings.swimlanes.configure}</button>
+                    </div>`
+                  : null
+              }
+              ${
+                swimlanesView.lanes.length === 0
+                  ? html`<div class="empty">
+                      <strong>${strings.noneFiltered}</strong>
+                      <span class="muted">${strings.pickOther}</span>
+                    </div>`
+                  : swimlanesView.lanes.map((lane) => {
+                      const collapsed = Boolean(collapsedLanes[lane.id])
+                      const activeStatuses = swimlanesView.statuses.filter(
+                        (st: ItemStatus) => lane.byStatus[st].length > 0 || st === 'needs_you' || st === 'in_progress'
+                      )
+                      return html`<section class=${`swimlane lane-c-${lane.color}`} key=${lane.id}>
+                        <button
+                          class="swimlane-head"
+                          aria-expanded=${!collapsed}
+                          onClick=${() => setCollapsedLanes((all) => ({ ...all, [lane.id]: !collapsed }))}
+                        >
+                          <span class="swimlane-accent"></span>
+                          <span class="chevron"><${Icon} name="chevron" size=${12} /></span>
+                          <span class="swimlane-name">${lane.name}</span>
+                          <span class="swimlane-counts">
+                            ${
+                              lane.counts.needsYou
+                                ? html`<span class="sbadge needs tabular"
+                                    >${strings.swimlanes.needsBadge(lane.counts.needsYou)}</span
+                                  >`
+                                : null
+                            }
+                            ${
+                              lane.counts.inProgress
+                                ? html`<span class="sbadge active tabular"
+                                    >${strings.swimlanes.activeBadge(lane.counts.inProgress)}</span
+                                  >`
+                                : null
+                            }
+                            ${
+                              lane.counts.waiting
+                                ? html`<span class="sbadge waiting tabular"
+                                    >${strings.swimlanes.waitingBadge(lane.counts.waiting)}</span
+                                  >`
+                                : null
+                            }
+                            ${
+                              showDone && doneWindowDays > 0 && lane.counts.done
+                                ? html`<span class="sbadge done tabular"
+                                    >${strings.swimlanes.doneBadge(lane.counts.done)}</span
+                                  >`
+                                : null
+                            }
+                            <span class="muted tabular sbadge-total"
+                              >${strings.swimlanes.laneItems(lane.counts.total)}</span
+                            >
+                          </span>
+                        </button>
+                        ${
+                          !collapsed
+                            ? html`<div class="swimlane-grid">
+                                ${activeStatuses.map((status) => {
+                                  const colItems = lane.byStatus[status]
+                                  const colLabel =
+                                    status === 'done' ? t().doneWindow(doneWindowDays) : t().status[status]
+                                  return html`<div class=${`lane-col kcol-${status}`} key=${status}>
+                                    <div class="lane-col-head">
+                                      <${StatusRing} status=${status} />
+                                      <span class="lane-col-title">${colLabel}</span>
+                                      <span class="muted tabular">${colItems.length}</span>
+                                    </div>
+                                    ${
+                                      colItems.length
+                                        ? html`<ul class="kcol-cards" aria-label=${`${lane.name} · ${colLabel}`}>
+                                            ${colItems.map((item) => renderCard(item, false))}
+                                          </ul>`
+                                        : html`<p class="kcol-empty muted">${strings.columnEmpty}</p>`
+                                    }
+                                  </div>`
+                                })}
+                              </div>`
+                            : null
+                        }
+                      </section>`
+                    })
+              }
+              ${renderSnoozedShelf(swimlanesView.snoozed)}
+            </div>`
+    }
+    ${
+      modalOpen
+        ? html`<${SwimlaneModal}
+            lanes=${customLanes}
+            discoveredBots=${discoveredBots}
+            onSave=${saveSwimlanes}
+            onClose=${() => setModalOpen(false)}
+          />`
+        : null
     }
   </main>`
 }

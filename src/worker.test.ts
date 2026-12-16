@@ -145,9 +145,9 @@ test('the first read notifies nothing; later, one arrival names its bot and seve
   })
   assert.equal(notificationOf([]), null)
   assert.deepEqual(attentionLine([a, b]), {
-    text: 'Bots 2',
+    text: 'PMO 2',
     tone: 'warning',
-    tooltip: "Bot Inbox : 2 cartes t'attendent chez 2 bots"
+    tooltip: "PMO Kanban : 2 cartes t'attendent chez 2 bots"
   })
   assert.equal(attentionLine([]).tone, 'neutral')
 })
@@ -167,9 +167,9 @@ test('an unreadable bot keeps its items known, so its answer is no flood, and th
   assert.deepEqual([...known.keys()], [1, 2])
   assert.deepEqual(arrivals(known, [a, b]), [])
   assert.deepEqual(attentionLine([a], ['Broken']), {
-    text: 'Bots 1+',
+    text: 'PMO 1+',
     tone: 'warning',
-    tooltip: "Bot Inbox : 1 carte t'attend\nBroken illisible"
+    tooltip: "PMO Kanban : 1 carte t'attend\nBroken illisible"
   })
 })
 
@@ -200,7 +200,7 @@ test('an answer goes to the chat that owns the item, only while the item still w
     'orchestration',
     'send',
     '--from',
-    'plugin:bot-inbox',
+    'plugin:pmo-kanban',
     '--to',
     'bot:Security Officer',
     '--type',
@@ -276,7 +276,7 @@ test('on an English machine the bot gets its answer in English, and the status b
     assert.equal(
       answerBody(62, 'Sentry token', [{ question: 'Rotate them?', reply: 'Yes' }]),
       [
-        'Answer from your owner to item 62 "Sentry token", sent from the Bot Inbox panel.',
+        'Answer from your owner to item 62 "Sentry token", sent from the PMO Kanban panel.',
         '',
         'Question: Rotate them?\nAnswer: Yes',
         '',
@@ -309,13 +309,13 @@ test('on an English machine the bot gets its answer in English, and the status b
     const a = item({ number: 1, bot: 'Cofounder', title: 'Pick' })
     const b = item({ number: 2, bot: 'Release Manager' })
     assert.deepEqual(attentionLine([a, b], ['Broken']), {
-      text: 'Bots 2+',
+      text: 'PMO 2+',
       tone: 'warning',
-      tooltip: 'Bot Inbox: 2 items need you across 2 bots\nBroken unreadable'
+      tooltip: 'PMO Kanban: 2 items need you across 2 bots\nBroken unreadable'
     })
-    assert.equal(attentionLine([a]).tooltip, 'Bot Inbox: 1 item needs you')
-    assert.equal(attentionLine([]).tooltip, 'Bot Inbox: nothing needs you')
-    assert.equal(failedLine('timeout').tooltip, 'Bot Inbox: could not read the bots (timeout)')
+    assert.equal(attentionLine([a]).tooltip, 'PMO Kanban: 1 item needs you')
+    assert.equal(attentionLine([]).tooltip, 'PMO Kanban: nothing needs you')
+    assert.equal(failedLine('timeout').tooltip, 'PMO Kanban: could not read the bots (timeout)')
     assert.deepEqual(notificationOf([a]), { title: 'Cofounder needs you', body: '1 Pick' })
     assert.equal(notificationOf([a, b])?.title, '2 new items need you')
   })
@@ -327,7 +327,7 @@ test('on a Korean machine the bot gets its answer in Korean, and the status bar 
     assert.equal(
       answerBody(62, 'Sentry token', [{ question: '교체할까요?', reply: '네' }]),
       [
-        '항목 62 「Sentry token」에 대한 소유자의 답변입니다. 봇 받은편지함 패널에서 보냈습니다.',
+        '항목 62 「Sentry token」에 대한 소유자의 답변입니다. PMO 칸반 패널에서 보냈습니다.',
         '',
         '질문: 교체할까요?\n답변: 네',
         '',
@@ -372,13 +372,13 @@ test('on a Korean machine the bot gets its answer in Korean, and the status bar 
     const a = item({ number: 1, bot: '매니저', title: 'Pick' })
     const b = item({ number: 2, bot: 'QA' })
     assert.deepEqual(attentionLine([a, b], ['Broken']), {
-      text: 'Bots 2+',
+      text: 'PMO 2+',
       tone: 'warning',
-      tooltip: '봇 받은편지함 · 답변이 필요한 항목 2개 · 봇 2개\n읽지 못한 봇: Broken'
+      tooltip: 'PMO 칸반 · 답변이 필요한 항목 2개 · 봇 2개\n읽지 못한 봇: Broken'
     })
-    assert.equal(attentionLine([a]).tooltip, '봇 받은편지함 · 답변이 필요한 항목 1개')
-    assert.equal(attentionLine([]).tooltip, '봇 받은편지함 · 답변할 항목 없음')
-    assert.equal(failedLine('timeout').tooltip, '봇 받은편지함 · 봇을 읽지 못했습니다 (timeout)')
+    assert.equal(attentionLine([a]).tooltip, 'PMO 칸반 · 답변이 필요한 항목 1개')
+    assert.equal(attentionLine([]).tooltip, 'PMO 칸반 · 답변할 항목 없음')
+    assert.equal(failedLine('timeout').tooltip, 'PMO 칸반 · 봇을 읽지 못했습니다 (timeout)')
     assert.deepEqual(notificationOf([a]), { title: '매니저에게 답변이 필요합니다', body: '1 Pick' })
     assert.equal(notificationOf([a, b])?.title, '답변할 새 항목 2개')
   })
@@ -504,4 +504,170 @@ test("a paired server's chat is found on that server and opened here, a Git work
   opened.length = 0
   await openChat(runner, open, 'worker-chat', [], 'build-mac', async () => [])
   assert.deepEqual(opened, ['repo-1::/Users/alice/projects/demo-app'])
+})
+
+test('Simplified Chinese (zh) worker messages, status bar tooltip, and notifications', async () => {
+  const { answerBody, answerItem, attentionLine, notificationOf, failedLine, withAnswers } = await import('./worker')
+  await inLanguage('zh', async () => {
+    assert.equal(
+      answerBody(18, '发布版本检查', [{ question: '现在发布吗？', reply: '立即发布' }]),
+      [
+        '来自所有者的回复，针对事项 18「发布版本检查」（由 PMO 看板面板发送）。',
+        '',
+        '问题：现在发布吗？\n回复：立即发布',
+        '',
+        '请据此继续推进，并在当前会话中回复或使用 orca bot item comment / set 更新事项 18。'
+      ].join('\n')
+    )
+    const waitingBoard = withAnswers(
+      {
+        loadedAt: NOW,
+        failures: [],
+        groups: [],
+        avatars: {},
+        snoozedHere: [],
+        items: [item({ number: 1, bot: 'frontend-bot', questionId: 'e1' })]
+      },
+      { '1': { question: 'e1', at: NOW - 60_000 } }
+    )
+    assert.match(waitingBoard.items[0]!.waitsOn!, /^等待 frontend-bot 读取你于 .+ 发送的回复$/)
+    const runner = async (args: string[]) =>
+      args[0] === 'bot'
+        ? envelope({
+            item: { status: 'needs_you', title: 'T', owner: { name: 'frontend-bot' }, question: { eventId: 'e1' } }
+          })
+        : envelope({ sent: true })
+    assert.deepEqual(await answerItem(runner, 5, [{ question: 'Q', reply: ' ' }]), {
+      sent: false,
+      reason: '请选择或输入回复内容'
+    })
+    const a = item({ number: 1, bot: 'frontend-bot', title: 'UI 评审' })
+    const b = item({ number: 2, bot: 'data-bot' })
+    assert.deepEqual(attentionLine([a, b], ['infra-bot']), {
+      text: 'PMO 2+',
+      tone: 'warning',
+      tooltip: 'PMO 看板：2 项待你处理 · 2 个机器人\ninfra-bot 读取失败'
+    })
+    assert.equal(attentionLine([]).tooltip, 'PMO 看板：暂无待处理事项')
+    assert.equal(failedLine('timeout').tooltip, 'PMO 看板：无法读取机器人（timeout）')
+    assert.deepEqual(notificationOf([a]), { title: 'frontend-bot 需要你的回复', body: '1 UI 评审' })
+    assert.equal(notificationOf([a, b])?.title, '2 项新事项待你处理')
+  })
+})
+
+test('done window fetches at most one bounded page per bot and filters to recent completed items', async () => {
+  const calls: string[][] = []
+  const runner = async (args: string[]) => {
+    calls.push(args)
+    if (args[1] === 'list')
+      return envelope({
+        bots: [{ name: 'frontend-bot' }, { name: 'data-bot', server: { name: 'build-box', on: 'build-box' } }]
+      })
+    const bot = args[args.indexOf('--bot') + 1]
+    const isDone = args.includes('--status') && args[args.indexOf('--status') + 1] === 'done'
+    if (isDone) {
+      if (bot === 'data-bot') throw new Error('done endpoint timeout')
+      return envelope({
+        items: [
+          { number: 101, status: 'done', title: 'Recent ship', createdAt: NOW - 10 * DAY, closedAt: NOW - 2 * DAY },
+          { number: 102, status: 'done', title: 'Old ship', createdAt: NOW - 30 * DAY, closedAt: NOW - 12 * DAY },
+          { number: 103, status: 'done', title: 'Updated recently', createdAt: NOW - 9 * DAY, updatedAt: NOW - DAY },
+          { number: 104, status: 'canceled', title: 'Canceled item', createdAt: NOW - DAY, closedAt: NOW - DAY }
+        ],
+        nextCursor: 'should-not-paginate'
+      })
+    }
+    return envelope({
+      items: [{ number: bot === 'frontend-bot' ? 1 : 2, status: 'in_progress', title: 'Active task', createdAt: NOW }]
+    })
+  }
+  const board = await loadBoard(
+    runner,
+    async () => ({}),
+    async () => [],
+    { doneWindowDays: 7, now: NOW }
+  )
+  // Open items still succeed even though data-bot's done fetch errored
+  assert.deepEqual(board.failures, [])
+  assert.equal(board.doneWindowDays, 7)
+  assert.deepEqual(
+    (board.doneItems ?? []).map((row) => row.number),
+    [103, 101]
+  )
+  // Done fetching is strictly bounded to one page per bot (never follows nextCursor)
+  const doneCalls = calls.filter((args) => args.includes('--status') && args.includes('done'))
+  assert.equal(doneCalls.length, 2)
+  assert.ok(doneCalls.every((args) => args.includes('--limit') && args[args.indexOf('--limit') + 1] === '50'))
+  assert.ok(doneCalls.every((args) => !args.includes('--cursor')))
+  const remoteDone = doneCalls.find((args) => args.includes('data-bot'))!
+  assert.ok(remoteDone.includes('--environment') && remoteDone.includes('build-box'))
+
+  // doneWindowDays = 0 disables Done fetching completely
+  calls.length = 0
+  const noDone = await loadBoard(
+    runner,
+    async () => ({}),
+    async () => [],
+    { doneWindowDays: 0, now: NOW }
+  )
+  assert.equal(calls.filter((args) => args.includes('--status')).length, 0)
+  assert.deepEqual(noDone.doneItems, [])
+})
+
+test('loadWorkspaceHealth queries local + uncovered paired servers and degrades gracefully on error', async () => {
+  const { loadWorkspaceHealth } = await import('./worker')
+  const calls: string[][] = []
+  const runner = async (args: string[]) => {
+    calls.push(args)
+    if (args.includes('--environment')) {
+      return envelope({
+        worktrees: [
+          {
+            workspaceKind: 'git',
+            worktreeId: 'wt-remote-1',
+            repo: 'ml-pipeline',
+            branch: 'exp/eval',
+            status: 'inactive',
+            lastActivityAt: NOW - 3 * 3_600_000,
+            agents: []
+          }
+        ]
+      })
+    }
+    return envelope({
+      worktrees: [
+        {
+          workspaceKind: 'git',
+          worktreeId: 'wt-local-1',
+          repo: 'web-app',
+          branch: 'feat/kanban',
+          status: 'working',
+          agents: [{ orcaSessionId: 's1', state: 'working', agentType: 'claude', stateStartedAt: NOW - 600_000 }]
+        }
+      ],
+      hostScope: { hostIds: ['local', 'already-covered'], omittedHostIds: ['remote-box'] }
+    })
+  }
+
+  const health = await loadWorkspaceHealth(runner, ['already-covered', 'remote-box'], 3, NOW)
+  assert.equal(health.activeWorkers, 1)
+  assert.equal(health.idleWorktrees, 1)
+  assert.equal(health.needsYouCount, 3)
+  assert.equal(health.error, null)
+  assert.equal(calls.length, 2)
+  assert.ok(calls[1]!.includes('remote-box'))
+
+  // Graceful fallback when CLI fails
+  const broken = await loadWorkspaceHealth(
+    async () => {
+      throw new Error('worktree ps timed out')
+    },
+    [],
+    2,
+    NOW
+  )
+  assert.equal(broken.activeWorkers, 0)
+  assert.equal(broken.idleWorktrees, 0)
+  assert.equal(broken.needsYouCount, 2)
+  assert.equal(broken.error, 'worktree ps timed out')
 })

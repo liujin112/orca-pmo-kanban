@@ -1,11 +1,23 @@
-// Pure logic shared by the worker (reading the CLI's JSON) and the panel (grouping and sorting).
-import type { BotItem, Deadline, ItemStatus, LinkedPr } from './protocol'
+// Pure logic shared by the worker (reading the CLI's JSON) and the UI (grouping and sorting).
+import type { BotItem, Deadline, ItemStatus, LinkedPr, OpenItemStatus } from './protocol'
 import { language, t, type RelativeDay } from './i18n.ts'
 
 /** The open statuses, in the order the panel shows their groups. */
-export const STATUSES: readonly ItemStatus[] = ['needs_you', 'in_progress', 'waiting', 'planned']
+export const STATUSES: readonly OpenItemStatus[] = ['needs_you', 'in_progress', 'waiting', 'planned']
+
+/** All Kanban statuses including recent Done. */
+export const ALL_STATUSES: readonly ItemStatus[] = ['needs_you', 'in_progress', 'waiting', 'planned', 'done']
+
+export const DEFAULT_DONE_WINDOW_DAYS = 7
+export const MAX_DONE_WINDOW_DAYS = 30
 
 const OPEN = new Set<string>(STATUSES)
+
+/** Clamps the doneWindowDays setting to an integer in 0..30. */
+export function normalizeDoneWindowDays(value: unknown, fallback = DEFAULT_DONE_WINDOW_DAYS): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.max(0, Math.min(MAX_DONE_WINDOW_DAYS, Math.trunc(value)))
+}
 
 /** Set aside and not back yet: out of what waits on you until its day comes. */
 export const isSnoozed = (item: BotItem, now: number) => item.snoozedUntil !== null && item.snoozedUntil > now
@@ -63,16 +75,19 @@ const DEADLINE_WORDS = ['échéance', 'echeance', 'deadline', 'due', ...RELATIVE
 const DEADLINE_CUE = /(?:avant|au plus tard|d'ici|pour|échéance|echeance|deadline)(?:\s+(?:le|au|du))?\s*$/iu
 /** The same in English ("before Dec 1", "due by the 20/11"), as whole words: "nearby 25/11" is no cue. */
 const ENGLISH_CUE = /(?<![\p{L}])(?:by|before|due|no later than|until|deadline)(?:\s+(?:on|the))?\s*$/iu
+/** Chinese deadline cues before a date ("截止12月1日", "最晚 11月20日"). */
+const CHINESE_CUE = /(?:截止|最晚|之前|到期|不晚于)\s*$/u
 
 /**
- * `27/11`, `02/12/2026`, `2026-12-01`, `1er décembre`, `Dec 1`, `December 1st`, `1 Dec`, or a deadline
- * word; never a version (`3.4.1`) or a ratio beyond a day and month (`2/13`). A numeric date is always
- * day first: `12/01` is the 12th of January, never December the 1st.
+ * `27/11`, `02/12/2026`, `2026-12-01`, `1er décembre`, `Dec 1`, `December 1st`, `1 Dec`, `12月1日`,
+ * or a deadline word; never a version (`3.4.1`) or a ratio beyond a day and month (`2/13`). A numeric
+ * date is always day first: `12/01` is the 12th of January, never December the 1st.
  */
 const DATE_PATTERN = new RegExp(
   [
     String.raw`(?<!\d)(?<d>0?[1-9]|[12]\d|3[01])/(?<m>0?[1-9]|1[0-2])(?:/(?<y>\d{2,4}))?(?![\d/])`,
     String.raw`(?<!\d)(?<iy>\d{4})-(?<im>\d{2})-(?<id>\d{2})(?!\d)`,
+    String.raw`(?<!\d)(?<zm>0?[1-9]|1[0-2])月(?<zd>0?[1-9]|[12]\d|3[01])[日号](?!\d)`,
     String.raw`(?<!\d)(?<nd>\d{1,2})(?:er)?\s+(?<nm>${MONTHS})(?![\p{L}])`,
     String.raw`(?<![\p{L}])(?<em>${ENGLISH_MONTHS})\.?\s+(?<ed>\d{1,2})${ORDINAL}(?![\d\p{L}])(?:,?\s+(?<ey>\d{4})(?!\d))?`,
     String.raw`(?<!\d)(?<fd>\d{1,2})${ORDINAL}\s+(?:of\s+)?(?<fm>${ENGLISH_MONTHS})(?![\p{L}])`,
@@ -92,6 +107,7 @@ function dayOf(groups: Record<string, string | undefined>, now: number): number 
   let day: number, month: number, year: number | null
   if (groups.d) [day, month, year] = [Number(groups.d), Number(groups.m), groups.y ? Number(groups.y) : null]
   else if (groups.iy) [day, month, year] = [Number(groups.id), Number(groups.im), Number(groups.iy)]
+  else if (groups.zm) [day, month, year] = [Number(groups.zd), Number(groups.zm), null]
   else if (groups.nd) [day, month, year] = [Number(groups.nd), monthOf(MONTH_NAMES, groups.nm!), null]
   else if (groups.ed)
     [day, month, year] = [
@@ -132,14 +148,13 @@ export function deadlineOf(now: number, createdAt: number, ...texts: (string | n
       const groups = found.groups ?? {}
       if (groups.word) {
         const day = RELATIVE_WORDS.get(groups.word.toLowerCase())
-        // "échéance" with no day says a deadline exists somewhere, not when: a chip could only say "Échéance"
         if (day === undefined || now - createdAt > RELATIVE_FOR_MS) continue
         return { label: t().relativeDay(day), at: relativeDay(day, startOfToday), overdue: false }
       }
       const at = dayOf(groups, now)
       if (at === null) continue
       const before = text.slice(Math.max(0, found.index! - 30), found.index)
-      const cued = DEADLINE_CUE.test(before) || ENGLISH_CUE.test(before)
+      const cued = DEADLINE_CUE.test(before) || ENGLISH_CUE.test(before) || CHINESE_CUE.test(before)
       if (at >= startOfToday + DAY_MS) return { label: t().deadlineOn(found[0], at), at, overdue: false }
       if (cued)
         return at < startOfToday
@@ -155,8 +170,6 @@ export function dateMention(now: number, ...texts: (string | null)[]): string | 
   return deadlineOf(now, now, ...texts)?.label ?? null
 }
 
-/** A word that reads as a name: capitalised (`Kinkslap`, `CRM`) or a slug (`youinv-web`, `v2`). */
-
 type RawDecision = { question?: unknown; replies?: { label?: unknown; recommended?: unknown }[] }
 
 /** One question with a recommended reply: the row can offer it; several questions need the detail. */
@@ -168,14 +181,18 @@ function quickReplyOf(raw: RawItem['question']): BotItem['quickReply'] {
   const label = text(recommended?.label)
   return question && label ? { question, label } : null
 }
-type RawItem = {
+
+export type RawItem = {
   number?: unknown
   status?: unknown
   title?: unknown
   createdAt?: unknown
+  updatedAt?: unknown
+  closedAt?: unknown
+  lastActivityAt?: unknown
   question?: { eventId?: unknown; text?: unknown; gist?: unknown; decisions?: unknown } | null
   wait?: { text?: unknown } | null
-  chat?: { id?: unknown } | null
+  chat?: { id?: unknown; title?: unknown } | null
   links?: unknown
   snoozedUntil?: unknown
 }
@@ -229,7 +246,7 @@ function questionOf(raw: RawItem['question']): string | null {
   return text(raw.gist) ?? text(raw.text)?.split('\n')[0] ?? null
 }
 
-/** One row of `orca bot item list --json`, or null when it is closed or not an item. */
+/** One open row of `orca bot item list --json`, or null when it is closed or not an item. */
 export function toBotItem(bot: string, raw: RawItem, now = Date.now()): BotItem | null {
   const status = raw.status
   const title = text(raw.title)
@@ -237,10 +254,11 @@ export function toBotItem(bot: string, raw: RawItem, now = Date.now()): BotItem 
   const question = questionOf(raw.question)
   const waitsOn = status === 'waiting' ? text(raw.wait?.text) : null
   const createdAt = typeof raw.createdAt === 'number' ? raw.createdAt : now
-  return {
+  const chatTitle = text(raw.chat?.title)
+  const item: BotItem = {
     bot,
     number: raw.number,
-    status: status as ItemStatus,
+    status: status as OpenItemStatus,
     title,
     question,
     questionId: typeof raw.question?.eventId === 'string' ? raw.question.eventId : null,
@@ -254,6 +272,53 @@ export function toBotItem(bot: string, raw: RawItem, now = Date.now()): BotItem 
     prs: linkedPrs(raw.links),
     snoozedUntil: typeof raw.snoozedUntil === 'number' && raw.snoozedUntil > now ? raw.snoozedUntil : null
   }
+  if (chatTitle !== null) item.chatTitle = chatTitle
+  if (typeof raw.updatedAt === 'number') item.updatedAt = raw.updatedAt
+  return item
+}
+
+/**
+ * One completed row of `orca bot item list --status done --json`, kept only when completed inside
+ * the configured Done window (`(closedAt ?? updatedAt ?? lastActivityAt ?? createdAt) >= cutoffMs`).
+ */
+export function toDoneBotItem(bot: string, raw: RawItem, cutoffMs: number, now = Date.now()): BotItem | null {
+  const title = text(raw.title)
+  if (raw.status !== 'done' || typeof raw.number !== 'number' || !title) return null
+  const createdAt = typeof raw.createdAt === 'number' ? raw.createdAt : now
+  const updatedAt = typeof raw.updatedAt === 'number' ? raw.updatedAt : null
+  const closedAt = typeof raw.closedAt === 'number' ? raw.closedAt : null
+  const lastActivityAt = typeof raw.lastActivityAt === 'number' ? raw.lastActivityAt : null
+  const completedAt = closedAt ?? updatedAt ?? lastActivityAt ?? createdAt
+  if (completedAt < cutoffMs) return null
+  const chatTitle = text(raw.chat?.title)
+  const item: BotItem = {
+    bot,
+    number: raw.number,
+    status: 'done',
+    title,
+    question: null,
+    questionId: null,
+    answeredAt: null,
+    quickReply: null,
+    waitsOn: null,
+    createdAt,
+    chatId: typeof raw.chat?.id === 'string' ? raw.chat.id : null,
+    groupId: null,
+    deadline: null,
+    prs: linkedPrs(raw.links),
+    snoozedUntil: null,
+    updatedAt,
+    closedAt: closedAt ?? updatedAt ?? lastActivityAt ?? createdAt
+  }
+  if (chatTitle !== null) item.chatTitle = chatTitle
+  return item
+}
+
+/** Completed items sorted newest-closed first; tie-broken by descending item number. */
+export function compareDoneItems(a: BotItem, b: BotItem): number {
+  const aAt = a.closedAt ?? a.updatedAt ?? a.createdAt
+  const bAt = b.closedAt ?? b.updatedAt ?? b.createdAt
+  return bAt - aAt || b.number - a.number
 }
 
 /**
@@ -276,7 +341,7 @@ export function applyFilters(items: readonly BotItem[], filters: Filters): BotIt
   return items.filter((item) => filters.bots === null || filters.bots.includes(item.bot))
 }
 
-export type Group = { status: ItemStatus; label: string; items: BotItem[] }
+export type Group = { status: OpenItemStatus; label: string; items: BotItem[] }
 
 /** Non-empty groups in their fixed order, each sorted by `compareItems`. */
 export function groupItems(items: readonly BotItem[]): Group[] {
@@ -297,7 +362,7 @@ const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
 
-/** A short age: "5m", "3h", "12d" in English, "5 min", "3 h", "12 j" in French. */
+/** A short age: "5m", "3h", "12d" in English, "5分钟", "3小时", "12天" in Chinese. */
 export function ageLabel(since: number, now: number): string {
   const elapsed = Math.max(0, now - since)
   if (elapsed < HOUR) return t().age(Math.max(1, Math.floor(elapsed / MINUTE)), 'minute')

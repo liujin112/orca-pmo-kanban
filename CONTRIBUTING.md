@@ -1,24 +1,28 @@
-# Contributing to Bot Inbox
+# Contributing to PMO Kanban
 
-Thanks for helping. Bot Inbox is a small plugin kept by one person, so a short note first saves us both time.
+Thanks for helping improve PMO Kanban.
 
 ## Bugs
 
-Open an issue with what happened, the error the panel shows, and your Orca version and OS.
+Open an issue with what happened, any error shown in the panel or editor, your Orca version, and OS.
 
 ## Changes
 
 - Small fixes: open a pull request directly.
-- A new feature, or anything large: open an issue first so we can agree on the shape. One feature per pull request.
-- A new permission in `orca-plugin.json`, or a change to how answers reach the bots, needs that issue first, and a line in the README's "What it is allowed to do" section.
-- If you change text in the panel, update both English and French in `src/i18n.ts`.
+- Larger features: open an issue first so we can align on the design.
+- Keep the repository strictly free of private or organization-specific defaults, bot names, hostnames, or file paths.
+- If you add or change UI strings, update both English (`en`) and Simplified Chinese (`zh`) in `src/i18n.ts` (and keep `fr`/`ko` compiling cleanly).
 
-## Before you open a pull request
+## Before opening a pull request
 
-    npm ci
-    npm run check
-    orca plugin test .
+```sh
+npm ci
+ORCA_VERSION=1.4.272 scripts/orca-types.sh .
+npm run check
+npm test
+orca plugin validate . --json
+```
 
 ## License
 
-Contributions are under the MIT license, like the rest of the project.
+Contributions are under the [MIT License](LICENSE), like the rest of the project.
