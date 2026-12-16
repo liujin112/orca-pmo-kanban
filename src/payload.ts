@@ -12,6 +12,10 @@ import type {
   ItemDetail,
   ItemStatus,
   LinkedPr,
+  PmoAlert,
+  PmoFeed,
+  PmoProposal,
+  ProposalsPayload,
   WorkspaceHealth
 } from './protocol'
 
@@ -21,6 +25,8 @@ export const ORCA_IPC_LIMIT_BYTES = 1024 * 1024
 export const MAX_RPC_BYTES = 512 * 1024
 /** Strict target budget for `orca.panels.post` pushes (Orca enforces 256 KiB). */
 export const MAX_POST_BYTES = 240 * 1024
+/** Strict budget for `board.proposals` RPC & pushes. */
+export const MAX_PROPOSALS_BYTES = 128 * 1024
 /** Strict budget for the persisted cached board snapshot in `orca.storage`. */
 export const MAX_STORAGE_BYTES = 200 * 1024
 
@@ -347,4 +353,79 @@ export function toCachedBoardSnapshot(board: Board): Board {
     servers: board.servers ?? {}
   }
   return JSON.parse(JSON.stringify(enforceBoardBudget(lean, MAX_STORAGE_BYTES))) as Board
+}
+
+const MAX_PROPOSALS_COUNT = 50
+const MAX_PROPOSAL_ALERTS = 20
+
+function trimPmoProposal(proposal: PmoProposal, compact: boolean): PmoProposal {
+  const out: PmoProposal = {
+    ...proposal,
+    id: truncateText(proposal.id, 120),
+    title: truncateText(proposal.title, compact ? 140 : 220),
+    goal: truncateText(proposal.goal, compact ? 180 : 360),
+    bot: truncateText(proposal.bot, 80),
+    eta: truncateText(proposal.eta, 60),
+    deliverable: truncateText(proposal.deliverable, compact ? 160 : 320),
+    prompt: truncateText(proposal.prompt, compact ? 1_200 : 4_000)
+  }
+  return out
+}
+
+function trimPmoAlert(alert: PmoAlert, compact: boolean): PmoAlert {
+  return { level: alert.level, text: truncateText(alert.text, compact ? 160 : 320) }
+}
+
+function trimPmoFeed(feed: PmoFeed, compact: boolean): PmoFeed {
+  const trimmed: PmoFeed = {
+    ...feed,
+    alerts: feed.alerts.slice(0, MAX_PROPOSAL_ALERTS).map((alert) => trimPmoAlert(alert, compact)),
+    proposals: feed.proposals.slice(0, MAX_PROPOSALS_COUNT).map((proposal) => trimPmoProposal(proposal, compact))
+  }
+  if (trimmed.windowLabel) trimmed.windowLabel = truncateText(trimmed.windowLabel, 120)
+  if (trimmed.summary) trimmed.summary = truncateText(trimmed.summary, compact ? 200 : 400)
+  if (trimmed.sourceRef) trimmed.sourceRef = truncateText(trimmed.sourceRef, 200)
+  return trimmed
+}
+
+/** Guarantees a `ProposalsPayload` stays strictly `<= maxBytes` UTF-8 bytes (default 128 KiB). */
+export function enforceProposalsBudget(payload: ProposalsPayload, maxBytes = MAX_PROPOSALS_BYTES): ProposalsPayload {
+  let current: ProposalsPayload = {
+    ...payload,
+    feed: payload.feed ? trimPmoFeed(payload.feed, false) : null,
+    dismissed: payload.dismissed.slice(-200),
+    error: truncateNullable(payload.error, 240)
+  }
+  if (utf8ByteLength(current) <= maxBytes) return current
+
+  if (current.feed) {
+    const compactFeed = trimPmoFeed(current.feed, true)
+    current = { ...current, feed: compactFeed }
+    if (utf8ByteLength(current) <= maxBytes) return current
+
+    current = fitPrefix(compactFeed.proposals, maxBytes, (proposals) => ({
+      ...current,
+      feed: { ...compactFeed, proposals }
+    })).payload
+    if (utf8ByteLength(current) <= maxBytes) return current
+
+    if (current.feed && current.feed.alerts.length) {
+      const feed2 = current.feed
+      current = fitPrefix(feed2.alerts, maxBytes, (alerts) => ({
+        ...current,
+        feed: { ...feed2, alerts }
+      })).payload
+      if (utf8ByteLength(current) <= maxBytes) return current
+    }
+  }
+
+  // Last resort: shed oldest dispatched/dismissed metadata
+  const dispatchedEntries = Object.entries(current.dispatched).sort((a, b) => b[1].at - a[1].at)
+  current = fitPrefix(dispatchedEntries, maxBytes, (entries) => ({
+    ...current,
+    dispatched: Object.fromEntries(entries)
+  })).payload
+  if (utf8ByteLength(current) <= maxBytes) return current
+
+  return fitPrefix(current.dismissed, maxBytes, (dismissed) => ({ ...current, dismissed })).payload
 }

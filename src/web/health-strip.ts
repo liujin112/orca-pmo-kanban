@@ -1,5 +1,6 @@
-// Compact Workspace & Worker Health Strip with click-to-expand popover listing active workers
-// and idle worktrees so the user can spot running agents and stale worktrees immediately.
+// Micro Health Pill (~24px height): compresses workspace & worker health into a single slim
+// clickable pill (`● 2 active · 1 idle WT` / `在跑 2 · 闲置WT 1`) with an optional expandable
+// drawer listing active workers and idle non-bot-home worktrees.
 import { html, useState } from '../vendor/preact.mjs'
 import { ageLabel } from '../items'
 import { t } from '../i18n'
@@ -8,24 +9,32 @@ import type { WorkspaceHealth } from '../protocol'
 export function HealthStrip({
   health,
   healthLoading = false,
-  needsYouCount,
   doneCount,
   doneWindowDays,
   doneLoading = false,
   doneLoaded = false,
   showDone,
+  showFilterControl = false,
+  filterOpen = false,
+  filterActive = false,
+  refreshing = false,
   onToggleDone,
+  onToggleFilter,
   onOpenWorkspace
 }: {
   health: WorkspaceHealth | undefined
   healthLoading?: boolean
-  needsYouCount: number
   doneCount: number
   doneWindowDays: number
   doneLoading?: boolean
   doneLoaded?: boolean
   showDone: boolean
+  showFilterControl?: boolean
+  filterOpen?: boolean
+  filterActive?: boolean
+  refreshing?: boolean
   onToggleDone: () => void
+  onToggleFilter?: () => void
   onOpenWorkspace: (workspaceId: string, host: string | null) => void
 }) {
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -35,52 +44,68 @@ export function HealthStrip({
   const idleWorktrees = health?.idleWorktrees ?? 0
   const pendingInitialHealth = healthLoading && !health
   const pendingInitialDone = doneLoading && !doneLoaded
+  const dotClass =
+    pendingInitialHealth || healthLoading ? 'loading' : activeWorkers > 0 ? 'working' : idleWorktrees > 0 ? 'idle' : ''
 
-  return html`<section class="health-wrap" aria-label=${strings.stripLabel}>
-    <div class="health-strip">
-      ${
-        pendingInitialHealth
-          ? html`<span class="health-pill static loading" role="status">
-              <span class="health-dot loading"></span>
-              <span>${strings.loading}</span>
-            </span>`
-          : html`<button
-                class=${`health-pill${activeWorkers > 0 ? ' active' : ''}${healthLoading ? ' loading' : ''}`}
-                aria-expanded=${drawerOpen}
-                onClick=${() => setDrawerOpen(!drawerOpen)}
+  return html`<section class="micro-health-wrap" aria-label=${strings.stripLabel}>
+    <div class="micro-health-row">
+      <button
+        class=${`micro-pill${activeWorkers > 0 ? ' active' : idleWorktrees > 0 ? ' warn' : ''}${drawerOpen ? ' open' : ''}`}
+        aria-expanded=${drawerOpen}
+        title=${strings.stripLabel}
+        onClick=${() => setDrawerOpen(!drawerOpen)}
+      >
+        <span class=${`health-dot ${dotClass}`.trim()}></span>
+        <span class="tabular clamp1">
+          ${pendingInitialHealth ? strings.loading : strings.compactSummary(activeWorkers, idleWorktrees)}
+        </span>
+        <span class="micro-caret" aria-hidden="true">${drawerOpen ? '▴' : '▾'}</span>
+      </button>
+
+      <div class="micro-health-right">
+        ${refreshing ? html`<span class="sync-dot" title=${t().panel.refreshing} aria-label=${t().panel.refreshing}></span>` : null}
+        ${
+          doneWindowDays > 0
+            ? html`<button
+                class=${`micro-chip done-toggle${showDone ? ' on' : ''}${doneLoading ? ' loading' : ''}`}
+                aria-pressed=${showDone}
+                title=${t().doneWindow(doneWindowDays)}
+                onClick=${onToggleDone}
               >
-                <span
-                  class=${`health-dot${activeWorkers > 0 ? ' working' : ''}${healthLoading ? ' loading' : ''}`}
-                ></span>
-                <span class="tabular">${strings.working(activeWorkers)}</span>
-              </button>
-              <button
-                class=${`health-pill${idleWorktrees > 0 ? ' warn' : ''}${healthLoading ? ' loading' : ''}`}
-                aria-expanded=${drawerOpen}
-                onClick=${() => setDrawerOpen(!drawerOpen)}
-              >
-                <span class=${`health-dot${idleWorktrees > 0 ? ' idle' : ''}${healthLoading ? ' loading' : ''}`}></span>
-                <span class="tabular">${strings.idle(idleWorktrees)}</span>
+                <span class="tabular">
+                  ${pendingInitialDone ? strings.doneCompactLoading(doneWindowDays) : strings.doneCompact(doneCount, doneWindowDays)}
+                </span>
               </button>`
-      }
-      <span class=${`health-pill static${needsYouCount > 0 ? ' needs' : ''}`}>
-        <span class=${`health-dot${needsYouCount > 0 ? ' needs' : ''}`}></span>
-        <span class="tabular">${strings.needsYou(needsYouCount)}</span>
-      </span>
-      ${
-        doneWindowDays > 0
-          ? html`<button
-              class=${`health-pill done-toggle${showDone ? ' on' : ''}${doneLoading ? ' loading' : ''}`}
-              aria-pressed=${showDone}
-              onClick=${onToggleDone}
-            >
-              <span class=${`health-dot done${doneLoading ? ' loading' : ''}`}></span>
-              <span class="tabular">
-                ${pendingInitialDone ? t().panel.doneLoadingPill(doneWindowDays) : t().doneCount(doneCount, doneWindowDays)}
-              </span>
-            </button>`
-          : null
-      }
+            : null
+        }
+        ${
+          showFilterControl && onToggleFilter
+            ? html`<button
+                class=${`micro-chip filter-btn${filterOpen || filterActive ? ' on' : ''}`}
+                aria-expanded=${filterOpen}
+                aria-label=${t().panel.views.filterToggle}
+                title=${t().panel.views.filterToggle}
+                onClick=${onToggleFilter}
+              >
+                <svg
+                  class="icon"
+                  width="11"
+                  height="11"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+                </svg>
+                ${filterActive ? html`<span class="filter-dot" aria-hidden="true"></span>` : null}
+              </button>`
+            : null
+        }
+      </div>
     </div>
     ${
       drawerOpen

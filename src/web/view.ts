@@ -12,8 +12,18 @@ import {
   whenLabel
 } from '../items'
 import { language, t } from '../i18n'
+import { isHiddenPmoCarrier } from '../proposals'
 import { buildSwimlaneBuckets, resolveEffectiveSwimlanes, type SwimlaneBucket } from '../swimlanes'
-import type { Board, BotItem, ItemStatus, LinkedPr, SwimlaneConfig } from '../protocol'
+import type {
+  Board,
+  BotItem,
+  ItemStatus,
+  LinkedPr,
+  PrimaryTab,
+  SwimlaneConfig,
+  ViewMode,
+  WideLanesLayout
+} from '../protocol'
 
 export { isSnoozed }
 
@@ -33,6 +43,49 @@ export type Choices = {
   open: GroupKey[]
   uncapped: GroupKey[]
   includeDone?: boolean
+  /** Optional free-text search query (matches title, bot, question, waitsOn, or item number). */
+  query?: string
+  /** When false (default), hides pure `[PMO]` feed carrier items whose status is not `needs_you`. */
+  showPmoCarriers?: boolean
+}
+
+/** Maps any stored/legacy `ViewMode` into the 3 primary tabs + wide-screen Lanes layout. */
+export function resolveTabState(mode: ViewMode): { tab: PrimaryTab; wideLayout: WideLanesLayout } {
+  if (mode === 'inbox') return { tab: 'inbox', wideLayout: 'matrix' }
+  if (mode === 'pmo') return { tab: 'pmo', wideLayout: 'matrix' }
+  if (mode === 'kanban') return { tab: 'lanes', wideLayout: 'columns' }
+  return { tab: 'lanes', wideLayout: 'matrix' }
+}
+
+/** Encodes the active tab + wide layout back into a `.pmoboard`-compatible `ViewMode`. */
+export function toBoardDocView(tab: PrimaryTab, wideLayout: WideLanesLayout): ViewMode {
+  if (tab === 'inbox') return 'inbox'
+  if (tab === 'pmo') return 'pmo'
+  return wideLayout === 'columns' ? 'kanban' : 'swimlanes'
+}
+
+function matchesQuery(item: BotItem, needle: string): boolean {
+  if (!needle) return true
+  if (String(item.number) === needle || `#${item.number}` === needle) return true
+  return (
+    item.title.toLowerCase().includes(needle) ||
+    item.bot.toLowerCase().includes(needle) ||
+    (item.question?.toLowerCase().includes(needle) ?? false) ||
+    (item.waitsOn?.toLowerCase().includes(needle) ?? false)
+  )
+}
+
+function filterSearch(items: readonly BotItem[], query?: string): BotItem[] {
+  const needle = (query ?? '').trim().toLowerCase()
+  return needle ? items.filter((item) => matchesQuery(item, needle)) : [...items]
+}
+
+/** Flattens a swimlane's items in status priority order for the narrow-sidebar vertical accordion. */
+export function laneFlatItems(bucket: SwimlaneBucket, includeDone: boolean): BotItem[] {
+  const statuses: ItemStatus[] = includeDone
+    ? ['needs_you', 'in_progress', 'waiting', 'planned', 'done']
+    : ['needs_you', 'in_progress', 'waiting', 'planned']
+  return statuses.flatMap((status) => bucket.byStatus[status])
 }
 
 export type BotChip = { name: string; avatar: string | null; needsYou: number; open: number }
@@ -67,6 +120,8 @@ export type View = {
   team: string | null
   groups: GroupView[]
   empty: 'none' | 'filtered' | null
+  /** Number of pure `[PMO]` feed carrier items currently hidden from triage rows. */
+  hiddenPmoCount: number
 }
 
 /** Every bot name known to the board, including bots with zero open items. */
@@ -128,15 +183,19 @@ function scopedBots(board: Board, bot: string | null, group: string | null): str
 }
 
 export function buildView(board: Board, chosen: Choices): View {
-  const bots = botChips(board)
-  const teams = groupChips(board)
+  const hideCarriers = !chosen.showPmoCarriers
+  const hiddenPmoCount = hideCarriers ? board.items.filter(isHiddenPmoCarrier).length : 0
+  const baseOpen = hideCarriers ? board.items.filter((item) => !isHiddenPmoCarrier(item)) : board.items
+  const effectiveBoard: Board = hideCarriers ? { ...board, items: baseOpen } : board
+  const bots = botChips(effectiveBoard)
+  const teams = groupChips(effectiveBoard)
   // a stored choice whose bot or group left the board falls back to all, instead of hiding everything
   const bot = chosen.bot !== null && bots.some((chip) => chip.name === chosen.bot) ? chosen.bot : null
   const chosenTeam = bot === null ? teams.find((chip) => chip.id === chosen.group) : undefined
   const team = chosenTeam?.id ?? null
   const now = board.loadedAt
   const filterBots = bot !== null ? [bot] : chosenTeam ? chosenTeam.members.map((member) => member.name) : null
-  const filtered = applyFilters(board.items, { bots: filterBots })
+  const filtered = filterSearch(applyFilters(baseOpen, { bots: filterBots }), chosen.query)
   const shown = filtered.filter((item) => !isSnoozed(item, now))
   const snoozed = filtered
     .filter((item) => isSnoozed(item, now))
@@ -144,7 +203,7 @@ export function buildView(board: Board, chosen: Choices): View {
   const doneWindowDays = board.doneWindowDays ?? 0
   const filteredDone =
     chosen.includeDone && doneWindowDays > 0
-      ? applyFilters(board.doneItems ?? [], { bots: filterBots }).sort(compareDoneItems)
+      ? filterSearch(applyFilters(board.doneItems ?? [], { bots: filterBots }), chosen.query).sort(compareDoneItems)
       : []
 
   const { count, oldestAt } = needsYou(shown)
@@ -192,7 +251,8 @@ export function buildView(board: Board, chosen: Choices): View {
     teams,
     team,
     groups,
-    empty: groups.length ? null : board.items.length || (board.doneItems?.length ?? 0) ? 'filtered' : 'none'
+    empty: groups.length ? null : baseOpen.length || (board.doneItems?.length ?? 0) ? 'filtered' : 'none',
+    hiddenPmoCount
   }
 }
 
@@ -211,18 +271,21 @@ export type KanbanView = {
 /** Builds status columns for Kanban view (with optional Done window column). */
 export function buildKanbanView(
   board: Board,
-  scope: { bot: string | null; group: string | null },
+  scope: { bot: string | null; group: string | null; query?: string; showPmoCarriers?: boolean },
   includeDone: boolean
 ): KanbanView {
   const filterBots = scopedBots(board, scope.bot, scope.group)
-  const filteredOpen = applyFilters(board.items, { bots: filterBots })
+  const baseOpen = scope.showPmoCarriers ? board.items : board.items.filter((item) => !isHiddenPmoCarrier(item))
+  const filteredOpen = filterSearch(applyFilters(baseOpen, { bots: filterBots }), scope.query)
   const now = board.loadedAt
   const active = filteredOpen.filter((item) => !isSnoozed(item, now))
   const snoozed = filteredOpen
     .filter((item) => isSnoozed(item, now))
     .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number)
   const doneWindowDays = board.doneWindowDays ?? 0
-  const filteredDone = applyFilters(board.doneItems ?? [], { bots: filterBots }).sort(compareDoneItems)
+  const filteredDone = filterSearch(applyFilters(board.doneItems ?? [], { bots: filterBots }), scope.query).sort(
+    compareDoneItems
+  )
 
   const columns: KanbanColumn[] = STATUSES.map((status) => ({
     status,
@@ -252,24 +315,28 @@ export type SwimlanesView = {
 /** Builds workstream swimlanes × statuses view. */
 export function buildSwimlanesView(
   board: Board,
-  scope: { bot: string | null; group: string | null },
+  scope: { bot: string | null; group: string | null; query?: string; showPmoCarriers?: boolean },
   customLanes: readonly SwimlaneConfig[],
   includeDone: boolean
 ): SwimlanesView {
   const filterBots = scopedBots(board, scope.bot, scope.group)
-  const filteredOpen = applyFilters(board.items, { bots: filterBots })
+  const baseOpen = scope.showPmoCarriers ? board.items : board.items.filter((item) => !isHiddenPmoCarrier(item))
+  const filteredOpen = filterSearch(applyFilters(baseOpen, { bots: filterBots }), scope.query)
   const now = board.loadedAt
   const active = filteredOpen.filter((item) => !isSnoozed(item, now))
   const snoozed = filteredOpen
     .filter((item) => isSnoozed(item, now))
     .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number)
   const doneWindowDays = board.doneWindowDays ?? 0
-  const filteredDone = applyFilters(board.doneItems ?? [], { bots: filterBots }).sort(compareDoneItems)
+  const filteredDone = filterSearch(applyFilters(board.doneItems ?? [], { bots: filterBots }), scope.query).sort(
+    compareDoneItems
+  )
   const showDone = includeDone && doneWindowDays > 0
 
   const effective = resolveEffectiveSwimlanes(customLanes, board.groups, allDiscoveredBots(board))
-  // Keep user-configured empty lanes visible when no bot/group filter is narrowing the board
-  const showEmptyLanes = effective.mode === 'custom' && filterBots === null
+  // Keep user-configured empty lanes visible when no bot/group/search filter is narrowing the board
+  const hasSearch = Boolean((scope.query ?? '').trim())
+  const showEmptyLanes = effective.mode === 'custom' && filterBots === null && !hasSearch
   const lanes = buildSwimlaneBuckets(active, filteredDone, effective.lanes, showDone, showEmptyLanes)
   const statuses: ItemStatus[] = showDone ? [...STATUSES, 'done'] : [...STATUSES]
 

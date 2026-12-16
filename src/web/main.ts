@@ -14,7 +14,7 @@ orca.on('theme', ({ colorScheme }) => document.documentElement.classList.toggle(
 const root = document.createElement('div')
 document.body.append(root)
 
-const VALID_VIEWS = new Set<ViewMode>(['inbox', 'kanban', 'swimlanes'])
+const VALID_VIEWS = new Set<ViewMode>(['inbox', 'lanes', 'pmo', 'kanban', 'swimlanes'])
 
 async function draw(): Promise<void> {
   const [langSetting, viewSetting] = await Promise.all([
@@ -23,7 +23,7 @@ async function draw(): Promise<void> {
   ])
   setLanguage(resolveLanguage(langSetting))
   const defaultView: ViewMode =
-    typeof viewSetting === 'string' && VALID_VIEWS.has(viewSetting as ViewMode) ? (viewSetting as ViewMode) : 'kanban'
+    typeof viewSetting === 'string' && VALID_VIEWS.has(viewSetting as ViewMode) ? (viewSetting as ViewMode) : 'inbox'
   render(html`<${App} key=${language()} surface="panel" defaultView=${defaultView} />`, root)
 }
 

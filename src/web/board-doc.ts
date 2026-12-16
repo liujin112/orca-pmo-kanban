@@ -13,7 +13,7 @@ export const DEFAULT_BOARD_DOC: BoardDoc = {
   showDone: true
 }
 
-const VALID_VIEWS = new Set<ViewMode>(['inbox', 'kanban', 'swimlanes'])
+const VALID_VIEWS = new Set<ViewMode>(['inbox', 'lanes', 'pmo', 'kanban', 'swimlanes'])
 
 export function parseBoardDoc(text: string): BoardDoc {
   const trimmed = text.trim()

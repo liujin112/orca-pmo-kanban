@@ -186,6 +186,7 @@ export type RawItem = {
   number?: unknown
   status?: unknown
   title?: unknown
+  description?: unknown
   createdAt?: unknown
   updatedAt?: unknown
   closedAt?: unknown
@@ -274,6 +275,9 @@ export function toBotItem(bot: string, raw: RawItem, now = Date.now()): BotItem 
   }
   if (chatTitle !== null) item.chatTitle = chatTitle
   if (typeof raw.updatedAt === 'number') item.updatedAt = raw.updatedAt
+  if (typeof raw.description === 'string' && /`{3,}\s*pmo-proposals\b/i.test(raw.description)) {
+    item.hasPmoProposals = true
+  }
   return item
 }
 

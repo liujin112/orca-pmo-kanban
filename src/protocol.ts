@@ -1,7 +1,9 @@
 // The panel / custom-editor <-> worker contract, declared once so worker and UI surfaces share it.
 export type OpenItemStatus = 'needs_you' | 'in_progress' | 'waiting' | 'planned'
 export type ItemStatus = OpenItemStatus | 'done'
-export type ViewMode = 'inbox' | 'kanban' | 'swimlanes'
+export type PrimaryTab = 'inbox' | 'lanes' | 'pmo'
+export type WideLanesLayout = 'columns' | 'matrix'
+export type ViewMode = PrimaryTab | 'kanban' | 'swimlanes'
 
 /** One bot item (open, or recently completed when fetched for the Done window). */
 export type BotItem = {
@@ -36,6 +38,8 @@ export type BotItem = {
   updatedAt?: number | null
   /** When a completed item was closed, when reported by the CLI. */
   closedAt?: number | null
+  /** True when the item's description carries a `pmo-proposals` fenced block (never embeds raw text). */
+  hasPmoProposals?: boolean
 }
 
 /** A pull request linked to an item; Orca fills its state when it has checked it, else only the ref. */
@@ -137,6 +141,53 @@ export type HealthPayload = {
   loading?: boolean
 }
 
+export type PmoProposalCategory = 'gpu' | 'cpu'
+
+export type PmoAlert = {
+  level: 'info' | 'warn' | 'error'
+  text: string
+}
+
+export type PmoProposal = {
+  id: string
+  category: PmoProposalCategory
+  title: string
+  goal: string
+  bot: string
+  environment?: string | null
+  usesGpu: boolean
+  eta: string
+  deliverable: string
+  prompt: string
+}
+
+export type PmoFeed = {
+  version: 1
+  generatedAt: string
+  windowLabel?: string
+  summary?: string
+  alerts: PmoAlert[]
+  proposals: PmoProposal[]
+  source?: 'file' | 'item'
+  sourceRef?: string
+}
+
+export type PmoDispatchedRecord = {
+  at: number
+  bot: string
+  title: string
+}
+
+/** Lightweight response payload for PMO proposals fetched off the `board.load` critical path (<= 128 KiB). */
+export type ProposalsPayload = {
+  feed: PmoFeed | null
+  dispatched: Record<string, PmoDispatchedRecord>
+  dismissed: string[]
+  loadedAt: number
+  loading?: boolean
+  error?: string | null
+}
+
 export type Board = {
   items: BotItem[]
   /** Recently completed items within `doneWindowDays`, newest closed first (merged in UI from `board.done`). */
@@ -174,6 +225,21 @@ declare module 'orca' {
     'board.done': { input: { force?: boolean } | undefined; output: DonePayload }
     /** Workspace & active worker health from `orca worktree ps`, cached and fetched off `board.load`. */
     'board.health': { input: { force?: boolean } | undefined; output: HealthPayload }
+    /** PMO proposals feed (local file or `[PMO]` item auto-discovery), cached and capped <= 128 KiB. */
+    'board.proposals': { input: { force?: boolean } | undefined; output: ProposalsPayload }
+    /** Dispatches a PMO proposal to its target bot via `orca orchestration send --type handoff`. */
+    'proposal.dispatch': {
+      input: { id: string; bot: string; title: string; prompt: string; environment?: string | null }
+      output: { dispatched: boolean; reason?: string; dispatchedAt?: number }
+    }
+    /** Marks a PMO proposal as dismissed in plugin storage. */
+    'proposal.dismiss': { input: { id: string }; output: { dismissed: string[] } }
+    /** Restores a previously dismissed PMO proposal. */
+    'proposal.restore': { input: { id: string }; output: { dismissed: string[] } }
+    /** Opens a bot's active chat/workspace by bot name (used by PMO proposal cards). */
+    'bot.openChat': { input: { bot: string }; output: { opened: boolean; reason?: string } }
+    /** Opens the full-width `.pmoboard` custom editor tab from the narrow sidebar. */
+    'board.openWide': { input: undefined; output: { opened: boolean; reason?: string } }
     /** One item's full content, as `orca bot item show` gives it. */
     'item.show': { input: { number: number; bot?: string }; output: ItemDetail }
     /** Shows the bot's workspace holding this chat, where the person answers. */
@@ -191,7 +257,7 @@ declare module 'orca' {
       output: { sent: boolean; reason?: string }
     }
     /** Sets an item aside until a time, or brings it back with null; kept in the plugin's own store. */
-    'item.snooze': { input: { number: number; until: number | null }; output: Board }
+    'item.snooze': { input: { number: number; until: number | null; bot?: string }; output: Board }
   }
   interface PluginPanelEvents {
     'item.focus': FocusRequest
@@ -201,5 +267,7 @@ declare module 'orca' {
     'board.done.changed': DonePayload
     /** Workspace & worker health finished loading or changed in background Phase B. */
     'board.health.changed': HealthPayload
+    /** PMO proposals feed or dispatch/dismiss state changed in background Phase B. */
+    'board.proposals.changed': ProposalsPayload
   }
 }

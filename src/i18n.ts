@@ -251,17 +251,31 @@ const en = {
     views: {
       switcherLabel: 'Board view',
       inbox: 'Inbox',
-      kanban: 'Kanban',
-      swimlanes: 'Swimlanes'
+      lanes: 'Lanes',
+      pmo: 'PMO',
+      kanban: 'Columns',
+      swimlanes: 'Matrix',
+      wideLayoutLabel: 'Wide board layout',
+      openWide: 'Open wide board (.pmoboard)',
+      filterToggle: 'Filter & search',
+      searchPlaceholder: 'Search items…',
+      clearFilter: 'Clear filter',
+      hiddenPmo: (count: number) => `${count} hidden [PMO] ${plural(count, 'feed', 'feeds')}`,
+      showHiddenPmo: 'Show',
+      hideHiddenPmo: 'Hide'
     },
     columnEmpty: 'No items',
     completedAt: (when: string) => `Done ${when}`,
+    answerFailedHint: 'Could not deliver answer via Orca CLI. Retry or answer in chat:',
     health: {
       stripLabel: 'Workspace health',
-      loading: 'Checking workspaces…',
+      loading: 'Checking…',
       working: (count: number) => `${count} working`,
       idle: (count: number) => `${count} idle worktrees`,
       needsYou: (count: number) => `${count} needs you`,
+      compactSummary: (active: number, idle: number) => `${active} active · ${idle} idle WT`,
+      doneCompact: (count: number, days: number) => `${days}d: ${count}`,
+      doneCompactLoading: (days: number) => `${days}d …`,
       activeWorkersTitle: 'Active workers',
       idleWorktreesTitle: 'Idle worktrees (24h)',
       noActiveWorkers: 'No active workers right now.',
@@ -307,7 +321,43 @@ const en = {
       needsBadge: (count: number) => `${count} needs you`,
       activeBadge: (count: number) => `${count} active`,
       waitingBadge: (count: number) => `${count} waiting`,
-      doneBadge: (count: number) => `${count} done`
+      doneBadge: (count: number) => `${count} done`,
+      compactNeeds: (count: number) => `${count} needs`,
+      compactActive: (count: number) => `${count} active`,
+      compactDone: (count: number) => `${count} 7d`
+    },
+    pmo: {
+      defaultTitle: 'PMO Proposals',
+      loading: 'Loading proposals…',
+      gpuGroup: 'Long-Running / GPU',
+      cpuGroup: 'Zero-GPU / Research & Prep',
+      gpuTag: 'GPU',
+      cpuTag: '0-GPU',
+      goalLabel: 'Goal',
+      deliverableLabel: 'Deliverable',
+      previewPrompt: 'Preview prompt',
+      hidePrompt: 'Hide prompt',
+      dispatch: 'Dispatch',
+      dispatching: 'Dispatching…',
+      dispatchPending: 'Dispatching in 4s…',
+      dispatchNow: 'Send now',
+      dispatched: 'Dispatched',
+      dispatchedAt: (when: string) => `Dispatched ${when}`,
+      dismiss: 'Dismiss',
+      restore: 'Restore',
+      dismissedCount: (count: number) => `${count} dismissed`,
+      openBotChat: (bot: string) => `Open ${bot}'s chat`,
+      retry: 'Retry',
+      dispatchFailed: 'Failed to dispatch proposal',
+      sourceItem: (ref: string) => `Item ${ref}`,
+      sourceFile: 'Local file',
+      updatedAgo: (when: string) => `Updated ${when}`,
+      wideBarLabel: (count: number, label: string) => `${label} · ${count} ${plural(count, 'proposal', 'proposals')}`,
+      openTab: 'Open PMO tab',
+      emptyTitle: 'No active PMO proposals',
+      emptyHint:
+        'Publish a bot item titled "[PMO] ..." with a ```pmo-proposals JSON block (works across paired servers automatically), or set pmoFeedPath in plugin settings.',
+      emptyAllHandled: 'All proposals in this feed have been dispatched or dismissed.'
     }
   }
 }
@@ -511,18 +561,32 @@ const zh: Strings = {
     },
     views: {
       switcherLabel: '看板视图',
-      inbox: '收件箱',
-      kanban: '看板',
-      swimlanes: '泳道'
+      inbox: '待办',
+      lanes: '泳道',
+      pmo: '提案',
+      kanban: '状态列',
+      swimlanes: '泳道矩阵',
+      wideLayoutLabel: '宽屏布局',
+      openWide: '宽屏打开 (.pmoboard)',
+      filterToggle: '筛选与搜索',
+      searchPlaceholder: '搜索事项…',
+      clearFilter: '清除筛选',
+      hiddenPmo: (count) => `已隐藏 ${count} 条 [PMO] 提案源`,
+      showHiddenPmo: '显示',
+      hideHiddenPmo: '隐藏'
     },
     columnEmpty: '暂无事项',
     completedAt: (when) => `完成于 ${when}`,
+    answerFailedHint: '未能通过 Orca CLI 发送回复，请重试或前往对话回复：',
     health: {
       stripLabel: '工作区健康状态',
-      loading: '正在检测工作区…',
+      loading: '检测中…',
       working: (count) => `${count} 运行中`,
       idle: (count) => `${count} 空闲工作树`,
       needsYou: (count) => `${count} 待处理`,
+      compactSummary: (active, idle) => `在跑 ${active} · 闲置WT ${idle}`,
+      doneCompact: (count, days) => `${days}天完成 ${count}`,
+      doneCompactLoading: (days) => `${days}天 …`,
       activeWorkersTitle: '运行中的 Agent',
       idleWorktreesTitle: '空闲工作树（近 24 小时）',
       noActiveWorkers: '当前没有运行中的 Agent。',
@@ -567,7 +631,43 @@ const zh: Strings = {
       needsBadge: (count) => `${count} 待处理`,
       activeBadge: (count) => `${count} 进行中`,
       waitingBadge: (count) => `${count} 等待中`,
-      doneBadge: (count) => `${count} 已完成`
+      doneBadge: (count) => `${count} 已完成`,
+      compactNeeds: (count) => `${count}待`,
+      compactActive: (count) => `${count}进`,
+      compactDone: (count) => `${count}完`
+    },
+    pmo: {
+      defaultTitle: 'PMO 任务提案',
+      loading: '正在加载提案…',
+      gpuGroup: '长耗时 / 占 GPU',
+      cpuGroup: '零 GPU / 调研与准备',
+      gpuTag: 'GPU',
+      cpuTag: '0-GPU',
+      goalLabel: '目标',
+      deliverableLabel: '产出',
+      previewPrompt: '查看指令',
+      hidePrompt: '收起指令',
+      dispatch: '派发',
+      dispatching: '派发中…',
+      dispatchPending: '4 秒后派发…',
+      dispatchNow: '立即派发',
+      dispatched: '已派发',
+      dispatchedAt: (when) => `已于 ${when} 派发`,
+      dismiss: '跳过',
+      restore: '恢复',
+      dismissedCount: (count) => `已跳过 ${count} 项`,
+      openBotChat: (bot) => `打开 ${bot} 的对话`,
+      retry: '重试',
+      dispatchFailed: '派发失败',
+      sourceItem: (ref) => `事项 ${ref}`,
+      sourceFile: '本地文件',
+      updatedAgo: (when) => `更新于 ${when}`,
+      wideBarLabel: (count, label) => `${label} · ${count} 条待派发`,
+      openTab: '查看提案',
+      emptyTitle: '暂无活跃 PMO 提案',
+      emptyHint:
+        '发布标题以 [PMO] 开头并包含 ```pmo-proposals JSON 代码块的机器人事项（跨配对服务器自动发现），或在插件设置中指定 pmoFeedPath 本地文件。',
+      emptyAllHandled: '当前批次提案已全部派发或跳过。'
     }
   }
 }
@@ -772,16 +872,19 @@ const fr: Strings = {
       help: 'afficher ou masquer cette aide'
     },
     views: {
+      ...en.panel.views,
       switcherLabel: 'Vue du tableau',
       inbox: 'Boîte',
-      kanban: 'Kanban',
-      swimlanes: 'Couloirs'
+      lanes: 'Lignes',
+      pmo: 'PMO',
+      kanban: 'Colonnes',
+      swimlanes: 'Matrice'
     },
     columnEmpty: 'Aucune carte',
     completedAt: (when) => `Terminée ${when}`,
     health: {
       ...en.panel.health,
-      loading: 'Vérification des espaces…'
+      loading: 'Vérification…'
     }
   }
 }
@@ -981,19 +1084,25 @@ const ko: Strings = {
       help: '도움말 표시 또는 숨기기'
     },
     views: {
+      ...en.panel.views,
       switcherLabel: '보드 보기',
-      inbox: '받은편지함',
-      kanban: '칸반',
-      swimlanes: '스윔레인'
+      inbox: '대기',
+      lanes: '레인',
+      pmo: 'PMO',
+      kanban: '열 보기',
+      swimlanes: '매트릭스'
     },
     columnEmpty: '항목 없음',
     completedAt: (when) => `${when} 완료`,
     health: {
       ...en.panel.health,
-      loading: '작업공간 확인 중…'
+      loading: '확인 중…'
     }
   }
 }
 
+/** Language table exported for i18n completeness tests. */
+export const TRANSLATIONS: Record<Language, Strings> = { en, zh, fr, ko }
+
 /** The strings of the language in use, read at each call so a test can switch it. */
-export const t = (): Strings => ({ en, zh, fr, ko })[current]
+export const t = (): Strings => TRANSLATIONS[current]

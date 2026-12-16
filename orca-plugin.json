@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "pmo-kanban",
   "name": "PMO Kanban",
-  "version": "0.1.1",
-  "description": "Multi-bot PMO Kanban board in Orca with configurable workstream swimlanes, Needs-you triage and inline replies, 7-day Done review, and real-time worktree health.",
+  "version": "0.2.0",
+  "description": "Narrow-sidebar-first multi-bot PMO Kanban & Proposals board in Orca with Inbox triage, collapsible workstream swimlanes, wide .pmoboard Kanban/Matrix view, PMO proposal dispatch, 7-day Done review, and real-time worktree health.",
   "author": {
     "name": "liujin112",
     "url": "https://github.com/liujin112"
@@ -94,11 +94,11 @@
       {
         "key": "defaultView",
         "title": "Default view",
-        "description": "Initial layout when opening the PMO Kanban sidebar panel.",
+        "description": "Initial tab when opening the PMO Kanban sidebar panel.",
         "type": "string",
-        "default": "kanban",
-        "enum": ["kanban", "swimlanes", "inbox"],
-        "enumLabels": ["Kanban", "Swimlanes", "Inbox"]
+        "default": "inbox",
+        "enum": ["inbox", "lanes", "pmo"],
+        "enumLabels": ["Inbox", "Lanes", "PMO"]
       },
       {
         "key": "doneWindowDays",
@@ -108,6 +108,14 @@
         "default": 7,
         "minimum": 0,
         "maximum": 30
+      },
+      {
+        "key": "pmoFeedPath",
+        "title": "PMO proposals feed file (optional)",
+        "description": "Optional local JSON file path (supports ~) for PMO task proposals. Leave empty to auto-discover [PMO] bot items across local and paired servers.",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/.orca/pmo-board.json"
       },
       {
         "key": "swimlanesJson",

@@ -1,7 +1,11 @@
-// The plugin's worker: reads every bot's open items fast in Phase A (never blocked by Done or
-// Worktree health), enriches recent Done items and workspace health asynchronously in Phase B with
-// TTL caching and strict UTF-8 byte budgets (<= 512 KiB RPC / <= 240 KiB push), persists a compact
-// cache for instant first paint, and relays owner replies cleanly back to bots.
+// The plugin's worker: reads every bot's open items fast in Phase A (never blocked by Done,
+// Worktree health, or PMO proposals), enriches Done, workspace health, and PMO proposals
+// asynchronously in Phase B with TTL caching and strict UTF-8 byte budgets (<= 512 KiB RPC /
+// <= 240 KiB push / <= 128 KiB proposals), persists a compact cache for instant first paint, and
+// relays owner replies and PMO dispatches cleanly via waking `--type handoff` bot mail.
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   compareDoneItems,
@@ -20,11 +24,24 @@ import {
   enforceDetailBudget,
   enforceDoneBudget,
   enforceHealthBudget,
+  enforceProposalsBudget,
   MAX_POST_BYTES,
+  MAX_PROPOSALS_BYTES,
   MAX_RPC_BYTES,
   toCachedBoardSnapshot
 } from './payload.ts'
-import type { Board, BotGroup, BotItem, DonePayload, HealthPayload, ItemDetail, WorkspaceHealth } from './protocol.ts'
+import { buildBotSendArgs, loadPmoFeed, MAX_FEED_FILE_BYTES, type RawItemShowForPmo } from './proposals.ts'
+import type {
+  Board,
+  BotGroup,
+  BotItem,
+  DonePayload,
+  HealthPayload,
+  ItemDetail,
+  PmoDispatchedRecord,
+  ProposalsPayload,
+  WorkspaceHealth
+} from './protocol.ts'
 import { botAvatars } from './server/avatars.ts'
 import { run } from './server/exec.ts'
 import { storedGroups, type StoredGroup } from './server/groups.ts'
@@ -44,6 +61,7 @@ export const BOT_LIST_TIMEOUT_MS = 10_000
 export const OPEN_TIMEOUT_MS = 12_000
 export const DONE_TIMEOUT_MS = 10_000
 export const HEALTH_TIMEOUT_MS = 8_000
+export const PROPOSALS_TIMEOUT_MS = 8_000
 const SHOW_TIMEOUT_MS = 12_000
 const ACTION_TIMEOUT_MS = 15_000
 
@@ -406,7 +424,8 @@ export async function loadBoard(
 
 /**
  * The server an item, a chat or a bot of the last read lives on. The bot's name settles it when
- * the panel sends it; else the item's number or chat as the last read found them.
+ * the panel sends it (exact match first, then case-insensitive); else the item's number or chat as
+ * the last read found them.
  */
 export function environmentOf(
   board: Board | null,
@@ -420,7 +439,34 @@ export function environmentOf(
     allItems.find((item) =>
       key.number !== undefined ? item.number === key.number : key.chatId !== undefined && item.chatId === key.chatId
     )?.bot
-  return bot ? (servers[bot] ?? null) : null
+  if (!bot) return null
+  if (servers[bot]) return servers[bot]!
+  const lower = bot.toLowerCase()
+  const matched = Object.entries(servers).find(([name]) => name.toLowerCase() === lower)
+  return matched ? matched[1] : null
+}
+
+/** Resolves a bot's canonical casing and paired server environment from the latest board snapshot. */
+export function resolveBotTarget(
+  board: Board | null,
+  botName: string,
+  explicitEnv?: string | null
+): { bot: string; environment: Environment } {
+  const trimmed = botName.trim()
+  const lower = trimmed.toLowerCase()
+  const allNames = board?.allBots ?? []
+  const canonical =
+    allNames.find((name) => name === trimmed) ??
+    allNames.find((name) => name.toLowerCase() === lower) ??
+    Object.keys(board?.servers ?? {}).find((name) => name.toLowerCase() === lower) ??
+    trimmed
+  const env =
+    typeof explicitEnv === 'string' && explicitEnv.trim()
+      ? explicitEnv.trim()
+      : explicitEnv === null
+        ? null
+        : environmentOf(board, { bot: canonical })
+  return { bot: canonical, environment: env }
 }
 
 export async function showItem(runner: Runner, number: number, environment: Environment = null): Promise<ItemDetail> {
@@ -442,8 +488,101 @@ export function answerBody(number: number, title: string, answers: readonly Answ
   return t().answerBody(number, title, answers)
 }
 
+type SendMailRawResult = {
+  sent?: unknown
+  delivered?: unknown
+  refused?: unknown
+  recordedOnly?: unknown
+  delivery?: unknown
+  outcome?: unknown
+  reason?: unknown
+  error?: { message?: unknown } | string | null
+  message?: unknown
+}
+
+const USE_ON_ERROR = /--on\b|use --on|do not use --environment|mailbox_is_local/i
+
+function checkSendReceipt(result: unknown): { ok: true } | { ok: false; reason: string } {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return { ok: true }
+  const rec = result as SendMailRawResult
+  const explicitFailure =
+    rec.sent === false ||
+    rec.delivered === false ||
+    rec.refused === true ||
+    rec.recordedOnly === true ||
+    rec.delivery === 'recorded' ||
+    rec.outcome === 'refused' ||
+    rec.outcome === 'failed'
+  if (!explicitFailure) return { ok: true }
+  const errMsg =
+    (typeof rec.reason === 'string' && rec.reason.trim()) ||
+    (typeof rec.error === 'string' && rec.error.trim()) ||
+    (rec.error && typeof rec.error === 'object' && typeof rec.error.message === 'string' && rec.error.message.trim()) ||
+    (typeof rec.message === 'string' && rec.message.trim()) ||
+    t().panel.notSent
+  return { ok: false, reason: errMsg }
+}
+
 /**
- * Sends the person's answer into the chat that owns the item, as Orca's mail between bots does.
+ * Sends waking `--type handoff` bot mail via safe argument array (no shell interpolation).
+ * On paired servers (`environment !== null`), tries `--environment <env>` first and automatically
+ * falls back to `--on <env>` if the host refuses `--environment` for `orchestration send`.
+ * Verifies the CLI receipt so refusals or passive non-waking records never masquerade as success.
+ */
+export async function sendBotMail(
+  runner: Runner,
+  params: {
+    bot: string
+    subject: string
+    body: string
+    itemNumber?: number
+    environment?: Environment
+    timeoutMs?: number
+  }
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const timeoutMs = params.timeoutMs ?? ACTION_TIMEOUT_MS
+  const primaryArgs = buildBotSendArgs({
+    bot: params.bot,
+    type: 'handoff',
+    subject: params.subject,
+    body: params.body,
+    itemNumber: params.itemNumber,
+    environment: params.environment ?? null,
+    routeMode: 'environment'
+  })
+
+  try {
+    const result = await cli<SendMailRawResult>(runner, primaryArgs, timeoutMs)
+    return checkSendReceipt(result)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (params.environment && USE_ON_ERROR.test(msg)) {
+      const fallbackArgs = buildBotSendArgs({
+        bot: params.bot,
+        type: 'handoff',
+        subject: params.subject,
+        body: params.body,
+        itemNumber: params.itemNumber,
+        environment: params.environment,
+        routeMode: 'on'
+      })
+      try {
+        const result = await cli<SendMailRawResult>(runner, fallbackArgs, timeoutMs)
+        return checkSendReceipt(result)
+      } catch (fallbackErr) {
+        return {
+          ok: false,
+          reason: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
+        }
+      }
+    }
+    return { ok: false, reason: msg }
+  }
+}
+
+/**
+ * Sends the person's answer into the chat that owns the item using waking `--type handoff` mail
+ * (`--type status` is recorded passively in Orca and never wakes the bot).
  * The item is read again first, so an answer never lands on a question already settled.
  */
 export async function answerItem(
@@ -451,8 +590,9 @@ export async function answerItem(
   number: number,
   answers: readonly Answer[],
   alreadyAnswered: string | null = null,
-  environment: Environment = null
-): Promise<{ sent: boolean; reason?: string; question?: string }> {
+  environment: Environment = null,
+  fallbackBot?: string
+): Promise<{ sent: boolean; reason?: string; question?: string; bot?: string }> {
   const given = answers
     .map((answer) => ({ question: clean(answer.question), reply: clean(answer.reply).slice(0, MAX_REPLY) }))
     .filter((answer) => answer.reply)
@@ -460,35 +600,44 @@ export async function answerItem(
   const { item } = await cli<{
     item?: { status?: unknown; title?: unknown; owner?: { name?: unknown }; question?: { eventId?: unknown } | null }
   }>(runner, onServer(['bot', 'item', 'show', String(number)], environment), SHOW_TIMEOUT_MS)
-  const bot = item?.owner?.name
-  if (item?.status !== 'needs_you' || typeof bot !== 'string') return { sent: false, reason: t().noLongerNeedsYou }
+  const bot = typeof item?.owner?.name === 'string' ? item.owner.name : fallbackBot
+  if (item?.status !== 'needs_you' || typeof bot !== 'string' || !bot.trim()) {
+    return { sent: false, reason: t().noLongerNeedsYou }
+  }
   const question = typeof item.question?.eventId === 'string' ? item.question.eventId : ''
   if (question && question === alreadyAnswered) return { sent: false, reason: t().alreadyAnswered(bot) }
   const title = typeof item.title === 'string' ? item.title : ''
-  await cli(
-    runner,
-    onServer(
-      [
-        'orchestration',
-        'send',
-        '--from',
-        'plugin:pmo-kanban',
-        '--to',
-        `bot:${bot}`,
-        '--type',
-        'status',
-        '--item',
-        String(number),
-        '--subject',
-        t().answerSubject(number),
-        '--body',
-        answerBody(number, title, given)
-      ],
-      environment
-    ),
-    ACTION_TIMEOUT_MS
-  )
-  return { sent: true, question }
+  const delivered = await sendBotMail(runner, {
+    bot,
+    itemNumber: number,
+    subject: t().answerSubject(number),
+    body: answerBody(number, title, given),
+    environment,
+    timeoutMs: ACTION_TIMEOUT_MS
+  })
+  if (!delivered.ok) return { sent: false, reason: delivered.reason }
+  return { sent: true, question, bot }
+}
+
+/** Dispatches a PMO proposal to its target bot via waking `--type handoff` mail. */
+export async function dispatchProposal(
+  runner: Runner,
+  params: { id: string; bot: string; title: string; prompt: string; environment?: Environment }
+): Promise<{ dispatched: boolean; reason?: string }> {
+  const bot = clean(params.bot)
+  const title = clean(params.title)
+  const prompt = params.prompt.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim()
+  if (!bot || !title || !prompt) {
+    return { dispatched: false, reason: 'Proposal requires non-empty bot, title, and prompt.' }
+  }
+  const res = await sendBotMail(runner, {
+    bot,
+    subject: title,
+    body: prompt,
+    environment: params.environment ?? null,
+    timeoutMs: ACTION_TIMEOUT_MS
+  })
+  return res.ok ? { dispatched: true } : { dispatched: false, reason: res.reason }
 }
 
 type OpenWorkspace = (workspaceId: string) => Promise<unknown>
@@ -543,14 +692,51 @@ export async function openChat(
   return { opened: true }
 }
 
-/** Snoozes kept by this plugin, by item number, with the time each one ends. */
+/** Opens a bot's active chat/workspace by bot name (used by PMO proposal cards). */
+export async function openBotChat(
+  runner: Runner,
+  open: OpenWorkspace,
+  bot: string,
+  groups: readonly StoredGroup[] = [],
+  environment: Environment = null,
+  list?: ListWorkspaces
+): Promise<{ opened: boolean; reason?: string }> {
+  try {
+    const res = await cli<{ chats?: { id?: unknown }[] }>(
+      runner,
+      onServer(['bot', 'chats', '--bot', bot], environment),
+      ACTION_TIMEOUT_MS
+    )
+    const chatId = res.chats?.find((entry) => typeof entry.id === 'string' && entry.id)?.id
+    if (typeof chatId === 'string') {
+      return await openChat(runner, open, chatId, groups, environment, list)
+    }
+  } catch {
+    // Fall back to agent list lookup below
+  }
+  const { agents } = await cli<{
+    agents?: { orcaSessionId?: unknown; worktreeId?: unknown; title?: unknown; bot?: unknown }[]
+  }>(runner, onServer(['agent', 'list'], environment), ACTION_TIMEOUT_MS)
+  const lower = bot.toLowerCase()
+  const match = agents?.find(
+    (agent) =>
+      typeof agent.worktreeId === 'string' &&
+      ((typeof agent.bot === 'string' && agent.bot.toLowerCase() === lower) ||
+        (typeof agent.title === 'string' && agent.title.toLowerCase().includes(lower)))
+  )
+  if (!match || typeof match.worktreeId !== 'string') return { opened: false, reason: t().chatGone }
+  await open(environment ? await localWorkspaceId(match.worktreeId, list) : match.worktreeId)
+  return { opened: true }
+}
+
+/** Snoozes kept by this plugin, by `bot:number` or legacy `number`, with the time each one ends. */
 export type Snoozes = Record<string, number>
 
 /** This panel's snoozes on top of Orca's: the later date holds, an ended one is ignored. */
 export function withSnoozes(board: Board, snoozes: Snoozes, now: number): Board {
   const snoozedHere: number[] = []
   const items = board.items.map((item) => {
-    const until = snoozes[String(item.number)]
+    const until = snoozes[`${item.bot}:${item.number}`] ?? snoozes[String(item.number)]
     if (typeof until !== 'number' || until <= now) return item
     snoozedHere.push(item.number)
     return { ...item, snoozedUntil: Math.max(until, item.snoozedUntil ?? 0) }
@@ -558,7 +744,7 @@ export function withSnoozes(board: Board, snoozes: Snoozes, now: number): Board 
   return { ...board, items, snoozedHere }
 }
 
-/** Answers sent from this panel, by item number: the question they answered and when they left. */
+/** Answers sent from this panel, by `bot:number` or legacy `number`: question id and timestamp. */
 export type Answered = Record<string, { question: string; at: number }>
 
 /**
@@ -567,7 +753,7 @@ export type Answered = Record<string, { question: string; at: number }>
  */
 export function withAnswers(board: Board, answered: Answered): Board {
   const items = board.items.map((item) => {
-    const sent = answered[String(item.number)]
+    const sent = answered[`${item.bot}:${item.number}`] ?? answered[String(item.number)]
     if (!sent || item.status !== 'needs_you' || item.questionId === null || sent.question !== item.questionId)
       return item
     return {
@@ -665,22 +851,66 @@ const healthFingerprint = (payload: HealthPayload) =>
     Boolean(payload.loading)
   ])
 
-function isValidCachedBoard(value: unknown): value is Board {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const candidate = value as Record<string, unknown>
-  return (
-    Array.isArray(candidate.items) &&
-    typeof candidate.loadedAt === 'number' &&
-    Array.isArray(candidate.groups) &&
-    Array.isArray(candidate.failures)
-  )
+const proposalsFingerprint = (payload: ProposalsPayload) =>
+  JSON.stringify([payload.feed, payload.dispatched, payload.dismissed, payload.error ?? null, Boolean(payload.loading)])
+
+/** Reads a local UTF-8 file with a strict byte ceiling so huge stray files can never OOM the worker. */
+async function readBoundedFile(filePath: string): Promise<string> {
+  const info = await stat(filePath)
+  if (!info.isFile()) throw new Error('PMO feed path is not a regular file')
+  if (info.size > MAX_FEED_FILE_BYTES) {
+    throw new Error(`PMO feed file exceeds ${Math.round(MAX_FEED_FILE_BYTES / 1024)} KiB limit`)
+  }
+  return readFile(filePath, 'utf8')
+}
+
+async function pluginKeyOf(runner: Runner): Promise<string | null> {
+  const { plugins } = await cli<{ plugins?: { pluginKey?: unknown }[] }>(runner, ['plugin', 'list'], ACTION_TIMEOUT_MS)
+  const key = plugins?.map((plugin) => plugin.pluginKey).find((k) => typeof k === 'string' && k.endsWith('.pmo-kanban'))
+  return typeof key === 'string' ? key : null
 }
 
 /** Shows this plugin's panel: no host method does, so the CLI opens it by the key Orca gave the plugin. */
 async function openPanel(runner: Runner): Promise<void> {
-  const { plugins } = await cli<{ plugins?: { pluginKey?: unknown }[] }>(runner, ['plugin', 'list'], ACTION_TIMEOUT_MS)
-  const key = plugins?.map((plugin) => plugin.pluginKey).find((k) => typeof k === 'string' && k.endsWith('.pmo-kanban'))
-  if (typeof key === 'string') await runner(['plugin', 'open', key, '--panel', 'pmo-kanban', '--json'])
+  const key = await pluginKeyOf(runner)
+  if (key) await runner(['plugin', 'open', key, '--panel', 'pmo-kanban', '--json'])
+}
+
+/**
+ * Opens a full-width `.pmoboard` custom editor tab: reuses an existing `.pmoboard` in the focused
+ * workspace when present, otherwise ensures `~/.orca/pmo-kanban/board.pmoboard` exists and opens it
+ * via `orca plugin open <key> --editor <file>`.
+ */
+async function openWideBoard(runner: Runner, orca: OrcaWorkerApi): Promise<{ opened: boolean; reason?: string }> {
+  try {
+    const ctx = await orca.host.call('workspace.readContext', undefined).catch(() => null)
+    const ws = (ctx as { workspace?: { id?: string; path?: string; hostId?: string | null } } | null)?.workspace
+    if (ws?.id && ws.path && (!ws.hostId || ws.hostId === 'local')) {
+      const entries = await readdir(ws.path).catch(() => [] as string[])
+      const existing = entries.find((name) => name.endsWith('.pmoboard'))
+      if (existing) {
+        await orca.host.call('editor.open', { workspaceId: ws.id, path: existing })
+        return { opened: true }
+      }
+    }
+
+    const dir = join(homedir(), '.orca', 'pmo-kanban')
+    const file = join(dir, 'board.pmoboard')
+    await mkdir(dir, { recursive: true })
+    const exists = await stat(file).then(
+      (s) => s.isFile(),
+      () => false
+    )
+    if (!exists) {
+      await writeFile(file, `${JSON.stringify({ version: 1, view: 'lanes', showDone: true }, null, 2)}\n`, 'utf8')
+    }
+    const key = await pluginKeyOf(runner)
+    if (!key) return { opened: false, reason: 'PMO Kanban plugin key not found' }
+    await cli(runner, ['plugin', 'open', key, '--editor', file], ACTION_TIMEOUT_MS)
+    return { opened: true }
+  } catch (error) {
+    return { opened: false, reason: error instanceof Error ? error.message : String(error) }
+  }
 }
 
 export const POLL_MS = 45_000
@@ -691,9 +921,12 @@ export const SETTLE_MS = 3_000
 export const FRESH_MS = 15_000
 export const DONE_TTL_MS = 90_000
 export const HEALTH_TTL_MS = 45_000
+export const PROPOSALS_TTL_MS = 30_000
 export const SNOOZES_KEY = 'pmo:snoozes'
 export const ANSWERS_KEY = 'pmo:answers'
 export const BOARD_CACHE_KEY = 'pmo:boardCache:v1'
+export const PMO_DISPATCHED_KEY = 'pmo:dispatched'
+export const PMO_DISMISSED_KEY = 'pmo:dismissed'
 const STATUS_ITEM = 'pmo-needs-you'
 
 export type StorageLike = {
@@ -709,6 +942,7 @@ export type BoardControllerDeps = {
   onBoardChanged: (board: Board) => void
   onDoneChanged: (payload: DonePayload) => void
   onHealthChanged: (payload: HealthPayload) => void
+  onProposalsChanged?: (payload: ProposalsPayload) => void
   onStatusBar?: (line: { text: string; tone: 'neutral' | 'warning'; tooltip: string }) => Promise<void> | void
   onNotify?: (note: { title: string; body: string }) => Promise<void> | void
   onLog?: (message: string) => void
@@ -716,18 +950,33 @@ export type BoardControllerDeps = {
   freshMs?: number
   doneTtlMs?: number
   healthTtlMs?: number
+  proposalsTtlMs?: number
   idlePollMs?: number
   panelActiveMs?: number
   initialDoneWindowDays?: number
+  initialPmoFeedPath?: string
+  readFileText?: (resolvedPath: string) => Promise<string>
+  homeDir?: string
+}
+
+function isValidCachedBoard(value: unknown): value is Board {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const candidate = value as Record<string, unknown>
+  return (
+    Array.isArray(candidate.items) &&
+    typeof candidate.loadedAt === 'number' &&
+    Array.isArray(candidate.groups) &&
+    Array.isArray(candidate.failures)
+  )
 }
 
 /**
  * Progressive two-phase board coordinator:
  * - Instant cached first paint from worker memory or persisted `orca.storage` snapshot
  * - Phase A fetches ONLY open items (+ groups + bounded avatars) and publishes immediately
- * - Phase B enriches Done (90s TTL) and Worktree Health (45s TTL) asynchronously without blocking
+ * - Phase B enriches Done (90s TTL), Worktree Health (45s TTL), and PMO Proposals (30s TTL) asynchronously
  * - In-flight coalescing & stale-generation cancellation prevent redundant CLI storms
- * - Every RPC response (<= 512 KiB) and panel push (<= 240 KiB) passes a hard UTF-8 byte check
+ * - Every RPC response (<= 512 KiB / <= 128 KiB proposals) and panel push (<= 240 KiB) passes a hard UTF-8 byte check
  */
 export function createBoardController(deps: BoardControllerDeps) {
   const runner = deps.runner ?? orcaCli
@@ -737,11 +986,15 @@ export function createBoardController(deps: BoardControllerDeps) {
   const freshMs = deps.freshMs ?? FRESH_MS
   const doneTtlMs = deps.doneTtlMs ?? DONE_TTL_MS
   const healthTtlMs = deps.healthTtlMs ?? HEALTH_TTL_MS
+  const proposalsTtlMs = deps.proposalsTtlMs ?? PROPOSALS_TTL_MS
   const idlePollMs = deps.idlePollMs ?? IDLE_POLL_MS
   const panelActiveMs = deps.panelActiveMs ?? PANEL_ACTIVE_MS
+  const onProposalsChanged = deps.onProposalsChanged ?? (() => undefined)
   const onStatusBar = deps.onStatusBar ?? (() => undefined)
   const onNotify = deps.onNotify ?? (() => undefined)
   const onLog = deps.onLog ?? (() => undefined)
+  const readFileText = deps.readFileText ?? readBoundedFile
+  const resolvedHomeDir = deps.homeDir ?? homedir()
 
   let latest: Board | null = null
   let latestRead: Board | null = null
@@ -751,10 +1004,12 @@ export function createBoardController(deps: BoardControllerDeps) {
   let latestShownGroups: BotGroup[] = []
   let latestDone: DonePayload | null = null
   let latestHealth: HealthPayload | null = null
+  let latestProposals: ProposalsPayload | null = null
 
   let shownBoardPrint = ''
   let shownDonePrint = ''
   let shownHealthPrint = ''
+  let shownProposalsPrint = ''
   let panelWaitingForFresh = false
   let known: Map<number, string> | null = null
 
@@ -763,10 +1018,14 @@ export function createBoardController(deps: BoardControllerDeps) {
   let doneInFlightForced = false
   let healthInFlight: Promise<HealthPayload> | null = null
   let healthInFlightForced = false
+  let proposalsInFlight: Promise<ProposalsPayload> | null = null
+  let proposalsInFlightForced = false
   let doneGen = 0
   let healthGen = 0
+  let proposalsGen = 0
 
   let doneWindowDays = normalizeDoneWindowDays(deps.initialDoneWindowDays, DEFAULT_DONE_WINDOW_DAYS)
+  let pmoFeedPath = (deps.initialPmoFeedPath ?? '').trim()
   let lastPanelActivityAt = 0
   let hydratePromise: Promise<void> | null = null
 
@@ -784,6 +1043,26 @@ export function createBoardController(deps: BoardControllerDeps) {
   async function readAnswered(): Promise<Answered> {
     const stored = await deps.storage.get(ANSWERS_KEY).catch(() => null)
     return stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Answered) : {}
+  }
+
+  async function readDispatched(): Promise<Record<string, PmoDispatchedRecord>> {
+    const stored = await deps.storage.get(PMO_DISPATCHED_KEY).catch(() => null)
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
+    const out: Record<string, PmoDispatchedRecord> = {}
+    for (const [id, entry] of Object.entries(stored as Record<string, unknown>)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const row = entry as Record<string, unknown>
+      if (typeof row.at === 'number' && typeof row.bot === 'string' && typeof row.title === 'string') {
+        out[id] = { at: row.at, bot: row.bot, title: row.title }
+      }
+    }
+    return out
+  }
+
+  async function readDismissed(): Promise<string[]> {
+    const stored = await deps.storage.get(PMO_DISMISSED_KEY).catch(() => null)
+    if (!Array.isArray(stored)) return []
+    return [...new Set(stored.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))]
   }
 
   function hydrateCache(): Promise<void> {
@@ -826,6 +1105,15 @@ export function createBoardController(deps: BoardControllerDeps) {
     if (forceBroadcast || print !== shownHealthPrint) {
       shownHealthPrint = print
       deps.onHealthChanged(pushPayload)
+    }
+  }
+
+  function postProposals(payload: ProposalsPayload, forceBroadcast = false): void {
+    const pushPayload = enforceProposalsBudget(payload, MAX_PROPOSALS_BYTES)
+    const print = proposalsFingerprint(pushPayload)
+    if (forceBroadcast || print !== shownProposalsPrint) {
+      shownProposalsPrint = print
+      onProposalsChanged(pushPayload)
     }
   }
 
@@ -985,9 +1273,93 @@ export function createBoardController(deps: BoardControllerDeps) {
     return runTask
   }
 
+  function refreshProposals(options: { force?: boolean } = {}): Promise<ProposalsPayload> {
+    const force = Boolean(options.force)
+    const now = nowFn()
+
+    if (!force && latestProposals && now - latestProposals.loadedAt < proposalsTtlMs) {
+      return Promise.resolve(enforceProposalsBudget({ ...latestProposals, loading: false }, MAX_PROPOSALS_BYTES))
+    }
+
+    if (proposalsInFlight && (!force || proposalsInFlightForced)) return proposalsInFlight
+
+    const gen = ++proposalsGen
+    proposalsInFlightForced = force
+    const targetFeedPath = pmoFeedPath
+
+    const runTask = (async (): Promise<ProposalsPayload> => {
+      if (!latestRead && phaseAInFlight) {
+        await phaseAInFlight.catch(() => null)
+      }
+      const board = latestRead ?? latest ?? cachedSnapshot
+      const [dispatched, dismissed, loaded] = await Promise.all([
+        readDispatched(),
+        readDismissed(),
+        loadPmoFeed({
+          feedPath: targetFeedPath,
+          homeDir: resolvedHomeDir,
+          readFileText,
+          openItems: board?.items ?? [],
+          showItemRaw: (candidate) =>
+            cli<RawItemShowForPmo>(
+              runner,
+              onServer(['bot', 'item', 'show', String(candidate.number)], environmentOf(board, { bot: candidate.bot })),
+              PROPOSALS_TIMEOUT_MS
+            )
+        })
+      ])
+      const payload = enforceProposalsBudget(
+        {
+          feed: loaded.feed,
+          dispatched,
+          dismissed,
+          loadedAt: nowFn(),
+          loading: false,
+          error: loaded.error
+        },
+        MAX_PROPOSALS_BYTES
+      )
+      if (gen === proposalsGen && targetFeedPath === pmoFeedPath) {
+        latestProposals = payload
+        postProposals(payload, true)
+      }
+      return latestProposals ?? payload
+    })()
+      .catch(async (error) => {
+        const reason = error instanceof Error ? error.message : String(error)
+        const [dispatched, dismissed] = await Promise.all([readDispatched(), readDismissed()])
+        const fallback = enforceProposalsBudget(
+          {
+            feed: latestProposals?.feed ?? null,
+            dispatched,
+            dismissed,
+            loadedAt: nowFn(),
+            loading: false,
+            error: reason
+          },
+          MAX_PROPOSALS_BYTES
+        )
+        if (gen === proposalsGen) {
+          latestProposals = fallback
+          postProposals(fallback, true)
+        }
+        return fallback
+      })
+      .finally(() => {
+        if (gen === proposalsGen) {
+          proposalsInFlight = null
+          proposalsInFlightForced = false
+        }
+      })
+
+    proposalsInFlight = runTask
+    return runTask
+  }
+
   function triggerPhaseB(options: { force?: boolean } = {}): void {
     if (doneWindowDays > 0) void refreshDone(options)
     void refreshHealth(options)
+    void refreshProposals(options)
   }
 
   function refreshPhaseA(options: { triggerPhaseB?: boolean; forcePhaseB?: boolean } = {}): Promise<Board> {
@@ -1043,6 +1415,16 @@ export function createBoardController(deps: BoardControllerDeps) {
         latestDone = empty
         postDone(empty, true)
       }
+    },
+
+    setPmoFeedPath(nextPath: string): void {
+      const normalized = nextPath.trim()
+      if (normalized === pmoFeedPath) return
+      pmoFeedPath = normalized
+      proposalsGen++
+      proposalsInFlight = null
+      proposalsInFlightForced = false
+      latestProposals = null
     },
 
     getDoneWindowDays(): number {
@@ -1109,6 +1491,76 @@ export function createBoardController(deps: BoardControllerDeps) {
       return refreshHealth({ force })
     },
 
+    /** Separate lightweight PMO Proposals RPC (capped <= 128 KiB, never blocks board.load). */
+    async getProposalsForPanel(force = false): Promise<ProposalsPayload> {
+      markPanelActive()
+      return refreshProposals({ force })
+    },
+
+    /** Dispatches a PMO proposal via `orca orchestration send --type handoff` and persists its receipt. */
+    async dispatchProposalById(input: {
+      id: string
+      bot: string
+      title: string
+      prompt: string
+      environment?: string | null
+    }): Promise<{ dispatched: boolean; reason?: string; dispatchedAt?: number }> {
+      markPanelActive()
+      const board = latestRead ?? latest ?? cachedSnapshot ?? (await refreshPhaseA().catch(() => null))
+      const target = resolveBotTarget(board, input.bot, input.environment)
+      const result = await dispatchProposal(runner, {
+        id: input.id,
+        bot: target.bot,
+        title: input.title,
+        prompt: input.prompt,
+        environment: target.environment
+      })
+      if (!result.dispatched) {
+        onLog(`proposal.dispatch failed (${input.id}): ${result.reason ?? 'unknown error'}`)
+        return result
+      }
+      const dispatchedAt = nowFn()
+      const current = await readDispatched()
+      const next: Record<string, PmoDispatchedRecord> = {
+        ...current,
+        [input.id]: { at: dispatchedAt, bot: target.bot, title: input.title }
+      }
+      await deps.storage.set(PMO_DISPATCHED_KEY, next)
+      if (latestProposals) {
+        latestProposals = enforceProposalsBudget({ ...latestProposals, dispatched: next }, MAX_PROPOSALS_BYTES)
+        postProposals(latestProposals, true)
+      }
+      return { dispatched: true, dispatchedAt }
+    },
+
+    /** Dismisses a PMO proposal id and persists it in `pmo:dismissed`. */
+    async dismissProposal(id: string): Promise<{ dismissed: string[] }> {
+      markPanelActive()
+      const trimmed = id.trim()
+      const current = await readDismissed()
+      const next = trimmed && !current.includes(trimmed) ? [...current, trimmed] : current
+      await deps.storage.set(PMO_DISMISSED_KEY, next)
+      if (latestProposals) {
+        latestProposals = enforceProposalsBudget({ ...latestProposals, dismissed: next }, MAX_PROPOSALS_BYTES)
+        postProposals(latestProposals, true)
+      }
+      return { dismissed: next }
+    },
+
+    /** Restores a previously dismissed PMO proposal id. */
+    async restoreProposal(id: string): Promise<{ dismissed: string[] }> {
+      markPanelActive()
+      const trimmed = id.trim()
+      const current = await readDismissed()
+      const next = current.filter((entry) => entry !== trimmed)
+      await deps.storage.set(PMO_DISMISSED_KEY, next)
+      if (latestProposals) {
+        latestProposals = enforceProposalsBudget({ ...latestProposals, dismissed: next }, MAX_PROPOSALS_BYTES)
+        postProposals(latestProposals, true)
+      }
+      return { dismissed: next }
+    },
+
     /** Background poll / event / startup refresh: coalesced and gentle when no panel is active. */
     refreshBackground(reason: 'startup' | 'poll' | 'event' | 'settings' | 'answer'): Promise<Board | null> {
       const activePanel = hasActivePanel()
@@ -1149,6 +1601,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     onBoardChanged: (board) => orca.panels.post('board.changed', board),
     onDoneChanged: (payload) => orca.panels.post('board.done.changed', payload),
     onHealthChanged: (payload) => orca.panels.post('board.health.changed', payload),
+    onProposalsChanged: (payload) => orca.panels.post('board.proposals.changed', payload),
     onStatusBar: (line) =>
       orca.host.call('statusBar.update', { id: STATUS_ITEM, ...line }).then(
         () => undefined,
@@ -1167,6 +1620,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     setLanguage(resolveLanguage(lang))
     const rawDays = await orca.settings.get('doneWindowDays').catch(() => undefined)
     controller.setDoneWindowDays(normalizeDoneWindowDays(rawDays, DEFAULT_DONE_WINDOW_DAYS))
+    const rawFeedPath = await orca.settings.get('pmoFeedPath').catch(() => '')
+    controller.setPmoFeedPath(typeof rawFeedPath === 'string' ? rawFeedPath : '')
   }
 
   void controller
@@ -1196,36 +1651,62 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('board.refresh', () => controller.refreshForPanel())
   orca.panels.handle('board.done', (request) => controller.getDoneForPanel(Boolean(request?.force)))
   orca.panels.handle('board.health', (request) => controller.getHealthForPanel(Boolean(request?.force)))
+  orca.panels.handle('board.proposals', (request) => controller.getProposalsForPanel(Boolean(request?.force)))
+  orca.panels.handle('proposal.dispatch', (request) => controller.dispatchProposalById(request))
+  orca.panels.handle('proposal.dismiss', ({ id }) => controller.dismissProposal(id))
+  orca.panels.handle('proposal.restore', ({ id }) => controller.restoreProposal(id))
+  orca.panels.handle('board.openWide', () => openWideBoard(orcaCli, orca))
 
   orca.panels.handle('item.answer', async ({ number, answers, bot }) => {
     const sent = await controller.readAnswered()
-    const result = await answerItem(
-      orcaCli,
-      number,
-      answers,
-      sent[String(number)]?.question ?? null,
-      await controller.where({ bot, number })
-    )
-    if (result.sent && result.question) {
-      const latestRead = controller.getLatestRead()
-      const open = new Map((latestRead?.items ?? []).map((item) => [String(item.number), item.questionId]))
-      const kept = Object.fromEntries(Object.entries(sent).filter(([key, entry]) => open.get(key) === entry.question))
-      kept[String(number)] = { question: result.question, at: Date.now() }
-      await orca.storage.set(ANSWERS_KEY, kept)
-      if (latestRead) await controller.republishCurrent()
+    const compositeKey = bot ? `${bot}:${number}` : String(number)
+    const already = sent[compositeKey]?.question ?? sent[String(number)]?.question ?? null
+    const env = await controller.where({ bot, number })
+    try {
+      const result = await answerItem(orcaCli, number, answers, already, env, bot)
+      if (!result.sent) {
+        orca.log(
+          `item.answer refused (#${number}, bot=${bot ?? '?'}, env=${env ?? 'local'}): ${result.reason ?? 'unknown'}`
+        )
+        return { sent: false, reason: result.reason }
+      }
+      if (result.question) {
+        const latestRead = controller.getLatestRead()
+        const openByComposite = new Map<string, string | null>()
+        const openByNum = new Map<string, string | null>()
+        for (const item of latestRead?.items ?? []) {
+          openByComposite.set(`${item.bot}:${item.number}`, item.questionId)
+          openByNum.set(String(item.number), item.questionId)
+        }
+        const kept = Object.fromEntries(
+          Object.entries(sent).filter(
+            ([key, entry]) => openByComposite.get(key) === entry.question || openByNum.get(key) === entry.question
+          )
+        )
+        const saveKey = result.bot ? `${result.bot}:${number}` : compositeKey
+        kept[saveKey] = { question: result.question, at: Date.now() }
+        await orca.storage.set(ANSWERS_KEY, kept)
+        if (latestRead) await controller.republishCurrent()
+      }
+      setTimeout(() => void controller.refreshBackground('answer'), SETTLE_MS)
+      return { sent: true }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      orca.log(`item.answer failed (#${number}, bot=${bot ?? '?'}, env=${env ?? 'local'}): ${reason}`)
+      return { sent: false, reason }
     }
-    if (result.sent) setTimeout(() => void controller.refreshBackground('answer'), SETTLE_MS)
-    return result
   })
 
-  orca.panels.handle('item.snooze', async ({ number, until }) => {
+  orca.panels.handle('item.snooze', async ({ number, until, bot }) => {
     const now = Date.now()
     const kept = Object.fromEntries(Object.entries(await controller.readSnoozes()).filter(([, end]) => end > now))
+    const key = bot ? `${bot}:${number}` : String(number)
     if (until === null || until <= now) {
+      delete kept[key]
       delete kept[String(number)]
       const latestRead = controller.getLatestRead()
-      controller.getKnown()?.set(number, latestRead?.items.find((item) => item.number === number)?.bot ?? '')
-    } else kept[String(number)] = until
+      controller.getKnown()?.set(number, bot ?? latestRead?.items.find((item) => item.number === number)?.bot ?? '')
+    } else kept[key] = until
     await orca.storage.set(SNOOZES_KEY, kept)
     return controller.republishCurrent()
   })
@@ -1241,6 +1722,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       chatId,
       controller.getStoredGroups(),
       await controller.where({ bot, chatId }),
+      async () => (await orca.host.call('workspace.list', undefined)).workspaces
+    )
+  )
+
+  orca.panels.handle('bot.openChat', async ({ bot }) =>
+    openBotChat(
+      orcaCli,
+      (workspaceId) => orca.host.call('workspace.open', { workspaceId }),
+      bot,
+      controller.getStoredGroups(),
+      await controller.where({ bot }),
       async () => (await orca.host.call('workspace.list', undefined)).workspaces
     )
   )

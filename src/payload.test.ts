@@ -4,11 +4,13 @@ import {
   enforceDetailBudget,
   enforceDoneBudget,
   enforceHealthBudget,
+  enforceProposalsBudget,
   MAX_AVATAR_DATA_URL_BYTES,
   MAX_DONE_ITEMS,
   MAX_HEALTH_IDLE,
   MAX_HEALTH_WORKERS,
   MAX_POST_BYTES,
+  MAX_PROPOSALS_BYTES,
   MAX_RPC_BYTES,
   MAX_STORAGE_BYTES,
   MAX_TOTAL_AVATARS_BYTES,
@@ -18,7 +20,7 @@ import {
   trimBotItem,
   utf8ByteLength
 } from './payload'
-import type { Board, BotItem, DonePayload, HealthPayload, ItemDetail } from './protocol'
+import type { Board, BotItem, DonePayload, HealthPayload, ItemDetail, ProposalsPayload } from './protocol'
 import { DAY, NOW, item } from './test-fixtures'
 
 test('trimBotItem truncates verbose summary text and caps PRs while keeping normal cards intact', () => {
@@ -214,4 +216,43 @@ test('large realistic datasets stay strictly below 1 MiB (<= 512 KiB RPC / <= 24
   assert.ok(utf8ByteLength(hugeDetail) > ORCA_IPC_LIMIT_BYTES)
   const boundedDetail = enforceDetailBudget(hugeDetail, MAX_RPC_BYTES)
   assert.ok(Buffer.byteLength(JSON.stringify(boundedDetail), 'utf8') <= MAX_RPC_BYTES)
+})
+
+test('enforceProposalsBudget caps massive PMO proposals feeds strictly <= 128 KiB', () => {
+  const hugeProposals: ProposalsPayload = {
+    loadedAt: NOW,
+    loading: false,
+    error: null,
+    dismissed: Array.from({ length: 300 }, (_, i) => `dismissed-${i}`),
+    dispatched: Object.fromEntries(
+      Array.from({ length: 100 }, (_, i) => [`d-${i}`, { at: NOW - i * 1000, bot: 'data-bot', title: `Job ${i}` }])
+    ),
+    feed: {
+      version: 1,
+      generatedAt: '2026-12-16T17:30:00Z',
+      windowLabel: 'Tonight Proposals',
+      summary: 'S'.repeat(1_000),
+      alerts: Array.from({ length: 30 }, (_, i) => ({
+        level: 'warn' as const,
+        text: `Alert ${i}: ${'A'.repeat(600)}`
+      })),
+      proposals: Array.from({ length: 80 }, (_, i) => ({
+        id: `p-${i}`,
+        category: i % 2 === 0 ? ('gpu' as const) : ('cpu' as const),
+        title: `Proposal ${i}: ${'T'.repeat(400)}`,
+        goal: 'G'.repeat(800),
+        bot: 'data-bot',
+        usesGpu: i % 2 === 0,
+        eta: '2h',
+        deliverable: 'D'.repeat(800),
+        prompt: `Execute experiment ${i}:\n${'P'.repeat(12_000)}`
+      }))
+    }
+  }
+
+  assert.ok(utf8ByteLength(hugeProposals) > 512 * 1024)
+  const bounded = enforceProposalsBudget(hugeProposals, MAX_PROPOSALS_BYTES)
+  const bytes = Buffer.byteLength(JSON.stringify(bounded), 'utf8')
+  assert.ok(bytes <= MAX_PROPOSALS_BYTES, `Proposals payload ${bytes} exceeded ${MAX_PROPOSALS_BYTES}`)
+  assert.ok((bounded.feed?.proposals.length ?? 0) > 0)
 })

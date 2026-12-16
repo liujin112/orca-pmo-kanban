@@ -193,7 +193,8 @@ test('an answer goes to the chat that owns the item, only while the item still w
   }
   assert.deepEqual(await answerItem(runner, 62, [{ question: 'Tu les changes ?', reply: '  Oui\u0007 ' }]), {
     sent: true,
-    question: 'e1066'
+    question: 'e1066',
+    bot: 'Security Officer'
   })
   const send = calls.find((args) => args[0] === 'orchestration')!
   assert.deepEqual(send.slice(0, 10), [
@@ -204,7 +205,7 @@ test('an answer goes to the chat that owns the item, only while the item still w
     '--to',
     'bot:Security Officer',
     '--type',
-    'status',
+    'handoff',
     '--item',
     '62'
   ])
@@ -459,11 +460,13 @@ test("an item of a paired server's bot is shown and answered on that server", as
   calls.length = 0
   assert.deepEqual(await answerItem(runner, 76, [{ question: 'Q', reply: 'Oui' }], null, 'build-mac'), {
     sent: true,
-    question: 'e7'
+    question: 'e7',
+    bot: 'Reviewer'
   })
   assert.deepEqual(calls[0], ['bot', 'item', 'show', '76', '--environment', 'build-mac', '--json'])
   const send = calls.find((args) => args[0] === 'orchestration')!
   assert.equal(send[send.indexOf('--to') + 1], 'bot:Reviewer')
+  assert.equal(send[send.indexOf('--type') + 1], 'handoff')
   assert.deepEqual(send.slice(-3), ['--environment', 'build-mac', '--json'])
   // this computer's bot: no --environment, as before
   calls.length = 0
@@ -941,4 +944,220 @@ test('Done & Health TTL caching, forced refresh coalescing, doneWindowDays=0 ski
   await controller.refreshBackground('poll')
   assert.equal(listCalls, beforeList + 1) // Phase A ran for status bar
   assert.equal(healthCalls, 3) // Phase B skipped while no panel is active!
+})
+
+test('P0 answering: single & multi-question local/paired items use waking --type handoff, fall back to --on, and never fake success on refusal', async () => {
+  const { answerItem, withAnswers } = await import('./worker')
+
+  await inLanguage('en', async () => {
+    // 1. Multi-question answer on paired remote server where host refuses --environment and requires --on
+    const calls: string[][] = []
+    const runner = async (args: string[]) => {
+      calls.push(args)
+      if (args[0] === 'bot') {
+        return envelope({
+          item: {
+            number: 42,
+            status: 'needs_you',
+            title: 'Overnight eval config',
+            owner: { name: 'data-bot' },
+            question: { eventId: 'e420' }
+          }
+        })
+      }
+      if (args.includes('--environment')) {
+        throw new Error('orchestration send with --environment is refused; use --on gpu-box instead')
+      }
+      return envelope({ sent: true, messageId: 'msg_ok_1' })
+    }
+
+    const res = await answerItem(
+      runner,
+      42,
+      [
+        { question: 'Which dataset split?', reply: 'val-v2' },
+        { question: 'Enable checkpoint upload?', reply: 'Yes' }
+      ],
+      null,
+      'gpu-box'
+    )
+    assert.deepEqual(res, { sent: true, question: 'e420', bot: 'data-bot' })
+    const sendCalls = calls.filter((c) => c[0] === 'orchestration')
+    assert.equal(sendCalls.length, 2)
+    // First attempt used --type handoff + --environment gpu-box
+    assert.equal(sendCalls[0]![sendCalls[0]!.indexOf('--type') + 1], 'handoff')
+    assert.ok(sendCalls[0]!.includes('--environment'))
+    // Fallback used --type handoff + --on gpu-box (no --environment)
+    assert.equal(sendCalls[1]![sendCalls[1]!.indexOf('--type') + 1], 'handoff')
+    assert.equal(sendCalls[1]![sendCalls[1]!.indexOf('--on') + 1], 'gpu-box')
+    assert.ok(!sendCalls[1]!.includes('--environment'))
+    const body = sendCalls[1]![sendCalls[1]!.indexOf('--body') + 1]!
+    assert.match(body, /- Which dataset split\?\n {2}Answer: val-v2/)
+    assert.match(body, /- Enable checkpoint upload\?\n {2}Answer: Yes/)
+
+    // 2. Receipt saying refused / recordedOnly must NOT pretend { sent: true }
+    const refusedRunner = async (args: string[]) =>
+      args[0] === 'bot'
+        ? envelope({
+            item: {
+              number: 42,
+              status: 'needs_you',
+              title: 'T',
+              owner: { name: 'data-bot' },
+              question: { eventId: 'e420' }
+            }
+          })
+        : envelope({ sent: false, refused: true, reason: 'bot chat closed' })
+
+    assert.deepEqual(await answerItem(refusedRunner, 42, [{ question: 'Q', reply: 'A' }], null, 'gpu-box'), {
+      sent: false,
+      reason: 'bot chat closed'
+    })
+
+    // 3. Cross-host composite key prevents local #12 and paired-server #12 collisions in withAnswers
+    const crossHostBoard = {
+      loadedAt: NOW,
+      failures: [],
+      groups: [],
+      avatars: {},
+      snoozedHere: [],
+      items: [
+        item({ number: 12, bot: 'frontend-bot', status: 'needs_you', questionId: 'e1' }),
+        item({ number: 12, bot: 'data-bot', status: 'needs_you', questionId: 'e1' })
+      ]
+    }
+    const applied = withAnswers(crossHostBoard, { 'data-bot:12': { question: 'e1', at: NOW - 10_000 } })
+    assert.equal(applied.items[0]!.status, 'needs_you')
+    assert.equal(applied.items[1]!.status, 'waiting')
+  })
+})
+
+test('PMO proposals RPCs: non-blocking discovery, dispatch with paired env auto-resolution, dismiss/restore, and <=128 KiB cap', async () => {
+  const { createBoardController, PMO_DISMISSED_KEY, PMO_DISPATCHED_KEY } = await import('./worker')
+  const { MAX_PROPOSALS_BYTES } = await import('./payload')
+
+  const showGate = deferred<string>()
+  const calls: string[][] = []
+  const proposalPushes: unknown[] = []
+  const storage = memoryStorage()
+
+  const feedJson = JSON.stringify({
+    version: 1,
+    generatedAt: '2026-12-16T17:30:00Z',
+    windowLabel: 'Tonight Proposals',
+    summary: 'Prepared 1 overnight run',
+    alerts: [{ level: 'info', text: 'Cluster ready' }],
+    proposals: [
+      {
+        id: 'prop-1',
+        category: 'gpu',
+        usesGpu: true,
+        title: 'Run benchmark suite',
+        goal: 'Measure throughput',
+        bot: 'Data-Bot',
+        eta: '2h',
+        deliverable: 'Benchmark summary',
+        prompt: 'Execute benchmark suite and report results.'
+      }
+    ]
+  })
+
+  const runner = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return envelope({
+        bots: [
+          { id: 'b1', name: 'infra-bot' },
+          { id: 'b2', name: 'data-bot', server: { name: 'gpu-box', on: 'gpu-box' } }
+        ]
+      })
+    }
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+      const bot = args[args.indexOf('--bot') + 1]
+      if (args.includes('--status')) return envelope({ items: [] })
+      return envelope({
+        items:
+          bot === 'infra-bot'
+            ? [{ number: 77, status: 'in_progress', title: '[PMO] Tonight Batch', createdAt: NOW, updatedAt: NOW }]
+            : [{ number: 5, status: 'needs_you', title: 'Approve config', createdAt: NOW }]
+      })
+    }
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+      return showGate.promise
+    }
+    if (args[0] === 'worktree') return envelope({ worktrees: [] })
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      return envelope({ sent: true, messageId: 'msg_dispatch_1' })
+    }
+    return envelope({})
+  }
+
+  const controller = createBoardController({
+    runner,
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage,
+    onBoardChanged: () => undefined,
+    onDoneChanged: () => undefined,
+    onHealthChanged: () => undefined,
+    onProposalsChanged: (p) => proposalPushes.push(p),
+    now: () => NOW
+  })
+
+  // Phase A board.load returns immediately even while PMO item show is blocked on showGate!
+  const board = await controller.getBoardForPanel()
+  assert.equal(board.items.length, 2)
+
+  // Now resolve PMO item show
+  showGate.resolve(
+    envelope({
+      item: { description: `\`\`\`pmo-proposals\n${feedJson}\n\`\`\`` },
+      events: []
+    })
+  )
+
+  const proposalsPayload = await controller.getProposalsForPanel()
+  assert.equal(proposalsPayload.feed?.proposals.length, 1)
+  assert.equal(proposalsPayload.feed?.source, 'item')
+  assert.equal(proposalsPayload.feed?.sourceRef, 'infra-bot#77')
+  assert.ok(Buffer.byteLength(JSON.stringify(proposalsPayload), 'utf8') <= MAX_PROPOSALS_BYTES)
+
+  // Dispatch proposal with different casing ('Data-Bot' -> resolves 'data-bot' + paired env 'gpu-box'!)
+  const dispatchRes = await controller.dispatchProposalById({
+    id: 'prop-1',
+    bot: 'Data-Bot',
+    title: 'Run benchmark suite',
+    prompt: 'Execute benchmark suite and report results.'
+  })
+  assert.equal(dispatchRes.dispatched, true)
+  const sendCall = calls.find((c) => c[0] === 'orchestration')!
+  assert.deepEqual(sendCall, [
+    'orchestration',
+    'send',
+    '--from',
+    'plugin:pmo-kanban',
+    '--to',
+    'bot:data-bot',
+    '--type',
+    'handoff',
+    '--subject',
+    'Run benchmark suite',
+    '--body',
+    'Execute benchmark suite and report results.',
+    '--environment',
+    'gpu-box',
+    '--json'
+  ])
+  const storedDispatched = (await storage.get(PMO_DISPATCHED_KEY)) as Record<string, { bot: string }>
+  assert.equal(storedDispatched['prop-1']?.bot, 'data-bot')
+
+  // Dismiss and restore persist cleanly in pmo:dismissed
+  const dismissed = await controller.dismissProposal('prop-1')
+  assert.deepEqual(dismissed.dismissed, ['prop-1'])
+  assert.deepEqual(await storage.get(PMO_DISMISSED_KEY), ['prop-1'])
+
+  const restored = await controller.restoreProposal('prop-1')
+  assert.deepEqual(restored.dismissed, [])
+  assert.deepEqual(await storage.get(PMO_DISMISSED_KEY), [])
+  assert.ok(proposalPushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_PROPOSALS_BYTES))
 })
