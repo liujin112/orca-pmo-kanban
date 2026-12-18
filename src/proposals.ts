@@ -416,7 +416,7 @@ export function buildBotSendArgs(params: {
   body: string
   itemNumber?: number
   environment?: string | null
-  routeMode?: 'environment' | 'on'
+  routeMode?: 'on' | 'environment'
 }): string[] {
   const args = [
     'orchestration',
@@ -433,8 +433,8 @@ export function buildBotSendArgs(params: {
   }
   args.push('--subject', params.subject, '--body', params.body)
   if (params.environment) {
-    if (params.routeMode === 'on') args.push('--on', params.environment)
-    else args.push('--environment', params.environment)
+    if (params.routeMode === 'environment') args.push('--environment', params.environment)
+    else args.push('--on', params.environment)
   }
   return args
 }

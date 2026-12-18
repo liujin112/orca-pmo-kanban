@@ -528,7 +528,8 @@ type SendMailRawResult = {
   message?: unknown
 }
 
-const USE_ON_ERROR = /--on\b|use --on|do not use --environment|mailbox_is_local/i
+const FALLBACK_TO_ENV_ERROR =
+  /--environment\b|use --environment|--on\b|unknown (?:option|flag|argument)|unrecognized|not supported|invalid_argument|mailbox_is_local/i
 
 function checkSendReceipt(result: unknown): { ok: true } | { ok: false; reason: string } {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return { ok: true }
@@ -553,9 +554,10 @@ function checkSendReceipt(result: unknown): { ok: true } | { ok: false; reason: 
 
 /**
  * Sends waking `--type handoff` bot mail via safe argument array (no shell interpolation).
- * On paired servers (`environment !== null`), tries `--environment <env>` first and automatically
- * falls back to `--on <env>` if the host refuses `--environment` for `orchestration send`.
- * Verifies the CLI receipt so refusals or passive non-waking records never masquerade as success.
+ * On paired servers (`environment !== null`), tries `--on <env>` first (matching `orca
+ * orchestration send --help`) and automatically falls back to `--environment <env>` if the
+ * host refuses `--on`. Verifies the CLI receipt so refusals or passive non-waking records
+ * never masquerade as success.
  */
 export async function sendBotMail(
   runner: Runner,
@@ -569,42 +571,39 @@ export async function sendBotMail(
   }
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const timeoutMs = params.timeoutMs ?? ACTION_TIMEOUT_MS
-  const primaryArgs = buildBotSendArgs({
-    bot: params.bot,
-    type: 'handoff',
-    subject: params.subject,
-    body: params.body,
-    itemNumber: params.itemNumber,
-    environment: params.environment ?? null,
-    routeMode: 'environment'
-  })
+  const sendWith = async (routeMode: 'on' | 'environment'): Promise<{ ok: true } | { ok: false; reason: string }> => {
+    const args = buildBotSendArgs({
+      bot: params.bot,
+      type: 'handoff',
+      subject: params.subject,
+      body: params.body,
+      itemNumber: params.itemNumber,
+      environment: params.environment ?? null,
+      routeMode
+    })
+    const result = await cli<SendMailRawResult>(runner, args, timeoutMs)
+    return checkSendReceipt(result)
+  }
+
+  let primaryReason: string
+  try {
+    const receipt = await sendWith('on')
+    if (receipt.ok || !params.environment || !FALLBACK_TO_ENV_ERROR.test(receipt.reason)) return receipt
+    primaryReason = receipt.reason
+  } catch (err) {
+    primaryReason = err instanceof Error ? err.message : String(err)
+    if (!params.environment || !FALLBACK_TO_ENV_ERROR.test(primaryReason)) {
+      return { ok: false, reason: primaryReason }
+    }
+  }
 
   try {
-    const result = await cli<SendMailRawResult>(runner, primaryArgs, timeoutMs)
-    return checkSendReceipt(result)
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    if (params.environment && USE_ON_ERROR.test(msg)) {
-      const fallbackArgs = buildBotSendArgs({
-        bot: params.bot,
-        type: 'handoff',
-        subject: params.subject,
-        body: params.body,
-        itemNumber: params.itemNumber,
-        environment: params.environment,
-        routeMode: 'on'
-      })
-      try {
-        const result = await cli<SendMailRawResult>(runner, fallbackArgs, timeoutMs)
-        return checkSendReceipt(result)
-      } catch (fallbackErr) {
-        return {
-          ok: false,
-          reason: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
-        }
-      }
+    return await sendWith('environment')
+  } catch (fallbackErr) {
+    return {
+      ok: false,
+      reason: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
     }
-    return { ok: false, reason: msg }
   }
 }
 
@@ -898,10 +897,65 @@ async function pluginKeyOf(runner: Runner): Promise<string | null> {
   return typeof key === 'string' ? key : null
 }
 
-/** Shows this plugin's panel: no host method does, so the CLI opens it by the key Orca gave the plugin. */
-async function openPanel(runner: Runner): Promise<void> {
-  const key = await pluginKeyOf(runner)
-  if (key) await runner(['plugin', 'open', key, '--panel', 'pmo-kanban', '--json'])
+/**
+ * Shows this plugin's panel via `orca plugin open` (no host method opens a panel directly),
+ * caching the discovered plugin key per worker activation so repeated opens only need one fast
+ * CLI call. Refreshes the key once if a cached key ever fails.
+ */
+export function createPanelOpener(runner: Runner) {
+  let cachedKey: string | null = null
+
+  const resolveKey = async (): Promise<string | null> => {
+    if (cachedKey) return cachedKey
+    const found = await pluginKeyOf(runner).catch(() => null)
+    if (found) cachedKey = found
+    return found
+  }
+
+  const open = async (): Promise<void> => {
+    const key = await resolveKey()
+    if (!key) return
+    try {
+      await runner(['plugin', 'open', key, '--panel', 'pmo-kanban', '--json'], { timeoutMs: ACTION_TIMEOUT_MS })
+    } catch (err) {
+      cachedKey = null
+      const refreshed = await resolveKey()
+      if (!refreshed || refreshed === key) throw err
+      await runner(['plugin', 'open', refreshed, '--panel', 'pmo-kanban', '--json'], { timeoutMs: ACTION_TIMEOUT_MS })
+    }
+  }
+
+  return { resolveKey, open }
+}
+
+/**
+ * Handles `pmo-kanban.openFromTasks` (`replaces: "view.tasks"`).
+ * Reads `interceptTasksView` from `settings.get` (fast IPC, well under Orca's 2 s `replaces`
+ * fallback budget): when enabled (default), triggers `openPanel()` non-blocking so the handler
+ * resolves immediately; when disabled, passes through to Orca's built-in `view.tasks` via
+ * `commands.run` (which never re-enters a plugin replacement).
+ */
+export async function handleOpenFromTasks(deps: {
+  getSetting: (key: string) => Promise<unknown>
+  openPanel: () => Promise<void> | void
+  runCommand: (params: { action: 'view.tasks' }) => Promise<unknown>
+  onLog?: (message: string) => void
+}): Promise<void> {
+  const intercept = await deps.getSetting('interceptTasksView').catch(() => true)
+  if (intercept === false) {
+    await deps.runCommand({ action: 'view.tasks' })
+    return
+  }
+  try {
+    const pending = deps.openPanel()
+    if (pending && typeof (pending as Promise<unknown>).catch === 'function') {
+      void (pending as Promise<unknown>).catch((err) => {
+        deps.onLog?.(`openFromTasks failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+    }
+  } catch (err) {
+    deps.onLog?.(`openFromTasks failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
 }
 
 /**
@@ -909,7 +963,11 @@ async function openPanel(runner: Runner): Promise<void> {
  * workspace when present, otherwise ensures `~/.orca/pmo-kanban/board.pmoboard` exists and opens it
  * via `orca plugin open <key> --editor <file>`.
  */
-async function openWideBoard(runner: Runner, orca: OrcaWorkerApi): Promise<{ opened: boolean; reason?: string }> {
+async function openWideBoard(
+  runner: Runner,
+  orca: OrcaWorkerApi,
+  resolveKey: () => Promise<string | null> = () => pluginKeyOf(runner)
+): Promise<{ opened: boolean; reason?: string }> {
   try {
     const ctx = await orca.host.call('workspace.readContext', undefined).catch(() => null)
     const ws = (ctx as { workspace?: { id?: string; path?: string; hostId?: string | null } } | null)?.workspace
@@ -932,7 +990,7 @@ async function openWideBoard(runner: Runner, orca: OrcaWorkerApi): Promise<{ ope
     if (!exists) {
       await writeFile(file, `${JSON.stringify({ version: 1, view: 'lanes', showDone: true }, null, 2)}\n`, 'utf8')
     }
-    const key = await pluginKeyOf(runner)
+    const key = await resolveKey()
     if (!key) return { opened: false, reason: 'PMO Kanban plugin key not found' }
     await cli(runner, ['plugin', 'open', key, '--editor', file], ACTION_TIMEOUT_MS)
     return { opened: true }
@@ -1631,7 +1689,17 @@ export function createBoardController(deps: BoardControllerDeps) {
   }
 }
 
+let activeCleanup: (() => void) | null = null
+
+export function deactivate(): void {
+  activeCleanup?.()
+  activeCleanup = null
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
+  deactivate()
+  const panelOpener = createPanelOpener(orcaCli)
+
   const controller = createBoardController({
     runner: orcaCli,
     avatars: botAvatars,
@@ -1669,13 +1737,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   void controller
     .hydrateCache()
     .then(() => applySettings())
-    .then(() => controller.refreshBackground('startup'))
+    .then(() => {
+      void panelOpener.resolveKey()
+      return controller.refreshBackground('startup')
+    })
 
   orca.settings.onDidChange(() => {
     void applySettings().then(() => controller.refreshBackground('settings'))
   })
 
-  setInterval(() => void controller.refreshBackground('poll'), POLL_MS)
+  const pollTimer = setInterval(() => void controller.refreshBackground('poll'), POLL_MS)
 
   let settle: ReturnType<typeof setTimeout> | undefined
   orca.events.on('agent.status.changed', () => {
@@ -1683,7 +1754,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     settle = setTimeout(() => void controller.refreshBackground('event'), SETTLE_MS)
   })
 
-  orca.commands.register('pmo-kanban.open', () => openPanel(orcaCli))
+  activeCleanup = () => {
+    clearInterval(pollTimer)
+    clearTimeout(settle)
+  }
+
+  orca.commands.register('pmo-kanban.open', () => panelOpener.open())
+  orca.commands.register('pmo-kanban.openFromTasks', () =>
+    handleOpenFromTasks({
+      getSetting: (key) => orca.settings.get(key),
+      openPanel: () => panelOpener.open(),
+      runCommand: (params) => orca.host.call('commands.run', params),
+      onLog: (msg) => orca.log(msg)
+    })
+  )
   orca.commands.register('pmo-kanban.refresh', async () => {
     await controller.refreshForPanel()
     return 'Refreshed PMO Kanban board.'
@@ -1697,7 +1781,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('proposal.dispatch', (request) => controller.dispatchProposalById(request))
   orca.panels.handle('proposal.dismiss', ({ id }) => controller.dismissProposal(id))
   orca.panels.handle('proposal.restore', ({ id }) => controller.restoreProposal(id))
-  orca.panels.handle('board.openWide', () => openWideBoard(orcaCli, orca))
+  orca.panels.handle('board.openWide', () => openWideBoard(orcaCli, orca, panelOpener.resolveKey))
 
   orca.panels.handle('item.answer', async ({ number, answers, bot }) => {
     const sent = await controller.readAnswered()

@@ -317,17 +317,17 @@ test('buildBotSendArgs constructs safe argument arrays with no shell interpolati
     trickyPrompt
   ])
 
-  const remoteEnvArgs = buildBotSendArgs({
+  const remoteDefaultArgs = buildBotSendArgs({
     bot: 'research-bot',
     type: 'handoff',
     subject: 'Your answer to item 14',
     body: 'Answer text',
     itemNumber: 14,
-    environment: 'gpu-box',
-    routeMode: 'environment'
+    environment: 'gpu-box'
   })
-  assert.deepEqual(remoteEnvArgs.slice(-2), ['--environment', 'gpu-box'])
-  assert.ok(remoteEnvArgs.includes('--item') && remoteEnvArgs[remoteEnvArgs.indexOf('--item') + 1] === '14')
+  assert.deepEqual(remoteDefaultArgs.slice(-2), ['--on', 'gpu-box'])
+  assert.ok(!remoteDefaultArgs.includes('--environment'))
+  assert.ok(remoteDefaultArgs.includes('--item') && remoteDefaultArgs[remoteDefaultArgs.indexOf('--item') + 1] === '14')
 
   const remoteOnArgs = buildBotSendArgs({
     bot: 'research-bot',
@@ -340,6 +340,18 @@ test('buildBotSendArgs constructs safe argument arrays with no shell interpolati
   })
   assert.deepEqual(remoteOnArgs.slice(-2), ['--on', 'gpu-box'])
   assert.ok(!remoteOnArgs.includes('--environment'))
+
+  const remoteEnvArgs = buildBotSendArgs({
+    bot: 'research-bot',
+    type: 'handoff',
+    subject: 'Your answer to item 14',
+    body: 'Answer text',
+    itemNumber: 14,
+    environment: 'gpu-box',
+    routeMode: 'environment'
+  })
+  assert.deepEqual(remoteEnvArgs.slice(-2), ['--environment', 'gpu-box'])
+  assert.ok(!remoteEnvArgs.includes('--on'))
 })
 
 test('parsePmoFeed parses and sanitizes 3-part briefing fields (inProgress, followUps, rationale) with v1 backward compatibility', () => {

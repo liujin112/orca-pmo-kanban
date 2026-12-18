@@ -467,11 +467,11 @@ test("an item of a paired server's bot is shown and answered on that server", as
   const send = calls.find((args) => args[0] === 'orchestration')!
   assert.equal(send[send.indexOf('--to') + 1], 'bot:Reviewer')
   assert.equal(send[send.indexOf('--type') + 1], 'handoff')
-  assert.deepEqual(send.slice(-3), ['--environment', 'build-mac', '--json'])
-  // this computer's bot: no --environment, as before
+  assert.deepEqual(send.slice(-3), ['--on', 'build-mac', '--json'])
+  // this computer's bot: no --on or --environment, as before
   calls.length = 0
   await answerItem(runner, 76, [{ question: 'Q', reply: 'Oui' }])
-  assert.ok(calls.every((args) => !args.includes('--environment')))
+  assert.ok(calls.every((args) => !args.includes('--on') && !args.includes('--environment')))
 })
 
 test("a paired server's chat is found on that server and opened here, a Git worktree by this Orca's id for it", async () => {
@@ -946,11 +946,11 @@ test('Done & Health TTL caching, forced refresh coalescing, doneWindowDays=0 ski
   assert.equal(healthCalls, 3) // Phase B skipped while no panel is active!
 })
 
-test('P0 answering: single & multi-question local/paired items use waking --type handoff, fall back to --on, and never fake success on refusal', async () => {
+test('P0 answering: single & multi-question local/paired items use waking --type handoff with --on primary, fall back to --environment on refusal, and never fake success', async () => {
   const { answerItem, withAnswers } = await import('./worker')
 
   await inLanguage('en', async () => {
-    // 1. Multi-question answer on paired remote server where host refuses --environment and requires --on
+    // 1. Multi-question answer on paired remote server tries --on first and falls back to --environment on refusal
     const calls: string[][] = []
     const runner = async (args: string[]) => {
       calls.push(args)
@@ -965,8 +965,8 @@ test('P0 answering: single & multi-question local/paired items use waking --type
           }
         })
       }
-      if (args.includes('--environment')) {
-        throw new Error('orchestration send with --environment is refused; use --on gpu-box instead')
+      if (args.includes('--on')) {
+        throw new Error("unknown option '--on'; use --environment gpu-box instead")
       }
       return envelope({ sent: true, messageId: 'msg_ok_1' })
     }
@@ -984,35 +984,41 @@ test('P0 answering: single & multi-question local/paired items use waking --type
     assert.deepEqual(res, { sent: true, question: 'e420', bot: 'data-bot' })
     const sendCalls = calls.filter((c) => c[0] === 'orchestration')
     assert.equal(sendCalls.length, 2)
-    // First attempt used --type handoff + --environment gpu-box
+    // First attempt used --type handoff + --on gpu-box (CLI ground truth)
     assert.equal(sendCalls[0]![sendCalls[0]!.indexOf('--type') + 1], 'handoff')
-    assert.ok(sendCalls[0]!.includes('--environment'))
-    // Fallback used --type handoff + --on gpu-box (no --environment)
+    assert.equal(sendCalls[0]![sendCalls[0]!.indexOf('--on') + 1], 'gpu-box')
+    assert.ok(!sendCalls[0]!.includes('--environment'))
+    // Fallback used --type handoff + --environment gpu-box (no --on)
     assert.equal(sendCalls[1]![sendCalls[1]!.indexOf('--type') + 1], 'handoff')
-    assert.equal(sendCalls[1]![sendCalls[1]!.indexOf('--on') + 1], 'gpu-box')
-    assert.ok(!sendCalls[1]!.includes('--environment'))
+    assert.equal(sendCalls[1]![sendCalls[1]!.indexOf('--environment') + 1], 'gpu-box')
+    assert.ok(!sendCalls[1]!.includes('--on'))
     const body = sendCalls[1]![sendCalls[1]!.indexOf('--body') + 1]!
     assert.match(body, /- Which dataset split\?\n {2}Answer: val-v2/)
     assert.match(body, /- Enable checkpoint upload\?\n {2}Answer: Yes/)
 
-    // 2. Receipt saying refused / recordedOnly must NOT pretend { sent: true }
-    const refusedRunner = async (args: string[]) =>
-      args[0] === 'bot'
-        ? envelope({
-            item: {
-              number: 42,
-              status: 'needs_you',
-              title: 'T',
-              owner: { name: 'data-bot' },
-              question: { eventId: 'e420' }
-            }
-          })
-        : envelope({ sent: false, refused: true, reason: 'bot chat closed' })
+    // 2. Receipt saying refused / recordedOnly must NOT pretend { sent: true } or blindly retry
+    let refusedSendCalls = 0
+    const refusedRunner = async (args: string[]) => {
+      if (args[0] === 'bot') {
+        return envelope({
+          item: {
+            number: 42,
+            status: 'needs_you',
+            title: 'T',
+            owner: { name: 'data-bot' },
+            question: { eventId: 'e420' }
+          }
+        })
+      }
+      refusedSendCalls++
+      return envelope({ sent: false, refused: true, reason: 'bot chat closed' })
+    }
 
     assert.deepEqual(await answerItem(refusedRunner, 42, [{ question: 'Q', reply: 'A' }], null, 'gpu-box'), {
       sent: false,
       reason: 'bot chat closed'
     })
+    assert.equal(refusedSendCalls, 1)
 
     // 3. Cross-host composite key prevents local #12 and paired-server #12 collisions in withAnswers
     const crossHostBoard = {
@@ -1144,7 +1150,7 @@ test('PMO proposals RPCs: non-blocking discovery, dispatch with paired env auto-
     'Run benchmark suite',
     '--body',
     'Execute benchmark suite and report results.',
-    '--environment',
+    '--on',
     'gpu-box',
     '--json'
   ])
@@ -1379,4 +1385,162 @@ test('a proposal goes out once, even when the sidebar and the wide board both di
   assert.deepEqual(await controller.dispatchProposalById(input), { dispatched: true, dispatchedAt: NOW })
   assert.equal(sends, 1)
   assert.equal(((await storage.get(PMO_DISPATCHED_KEY)) as Record<string, { at: number }>)['p-1']?.at, NOW)
+})
+
+test('pmo-kanban.openFromTasks opens PMO Kanban non-blocking when interceptTasksView is true/default, or delegates to view.tasks when false', async () => {
+  const { createPanelOpener, handleOpenFromTasks } = await import('./worker')
+
+  // 1. interceptTasksView = true: opens PMO Kanban immediately without awaiting slow CLI spawn
+  const slowOpen = deferred<void>()
+  let openCalls = 0
+  const hostCalls: { action: string }[] = []
+  const logs: string[] = []
+
+  await handleOpenFromTasks({
+    getSetting: async (key) => {
+      assert.equal(key, 'interceptTasksView')
+      return true
+    },
+    openPanel: () => {
+      openCalls++
+      return slowOpen.promise
+    },
+    runCommand: async (params) => {
+      hostCalls.push(params)
+      return { ran: true }
+    },
+    onLog: (msg) => logs.push(msg)
+  })
+  assert.equal(openCalls, 1)
+  assert.equal(hostCalls.length, 0)
+  // Async failure from non-blocking openPanel is caught and logged (never unhandled rejection)
+  slowOpen.reject(new Error('no_workspace'))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(logs.length, 1)
+  assert.match(logs[0]!, /no_workspace/)
+
+  // 2. Unset / failed setting read defaults to true (opens PMO Kanban)
+  await handleOpenFromTasks({
+    getSetting: async () => undefined,
+    openPanel: () => {
+      openCalls++
+    },
+    runCommand: async (params) => {
+      hostCalls.push(params)
+      return { ran: true }
+    }
+  })
+  assert.equal(openCalls, 2)
+  assert.equal(hostCalls.length, 0)
+
+  // 3. interceptTasksView = false: delegates to built-in view.tasks via commands.run and does NOT open panel
+  await handleOpenFromTasks({
+    getSetting: async (key) => {
+      assert.equal(key, 'interceptTasksView')
+      return false
+    },
+    openPanel: () => {
+      openCalls++
+    },
+    runCommand: async (params) => {
+      hostCalls.push(params)
+      return { ran: true }
+    }
+  })
+  assert.equal(openCalls, 2)
+  assert.deepEqual(hostCalls, [{ action: 'view.tasks' }])
+
+  // 4. createPanelOpener caches pluginKey across opens and refreshes once if key changes
+  const cliCalls: string[][] = []
+  let activeKey = 'liujin112.pmo-kanban'
+  const opener = createPanelOpener(async (args) => {
+    cliCalls.push(args)
+    if (args[0] === 'plugin' && args[1] === 'list') {
+      return envelope({ plugins: [{ pluginKey: activeKey }] })
+    }
+    if (args[0] === 'plugin' && args[1] === 'open' && args[2] !== activeKey) {
+      throw new Error('plugin not found')
+    }
+    return envelope({ opened: true })
+  })
+
+  await opener.open()
+  await opener.open()
+  // Second open reused cached key (only 1 `plugin list` call total)
+  assert.equal(cliCalls.filter((c) => c[1] === 'list').length, 1)
+  assert.equal(cliCalls.filter((c) => c[1] === 'open').length, 2)
+  assert.deepEqual(cliCalls.at(-1), ['plugin', 'open', 'liujin112.pmo-kanban', '--panel', 'pmo-kanban', '--json'])
+
+  // If plugin key changes (e.g. switched to local dev install), retries discovery once
+  activeKey = 'local.pmo-kanban'
+  await opener.open()
+  assert.equal(cliCalls.filter((c) => c[1] === 'list').length, 2)
+  assert.deepEqual(cliCalls.at(-1), ['plugin', 'open', 'local.pmo-kanban', '--panel', 'pmo-kanban', '--json'])
+})
+
+test('paired-server proposal dispatch tries --on first and falls back to --environment on refusal', async () => {
+  const { dispatchProposal } = await import('./worker')
+
+  // 1. Primary --on succeeds in a single call
+  const primaryCalls: string[][] = []
+  const primaryRes = await dispatchProposal(
+    async (args) => {
+      primaryCalls.push(args)
+      return envelope({ sent: true })
+    },
+    {
+      id: 'prop-on',
+      bot: 'data-bot',
+      title: 'Run eval',
+      prompt: 'Execute eval benchmark.',
+      environment: 'gpu-box'
+    }
+  )
+  assert.deepEqual(primaryRes, { dispatched: true })
+  assert.equal(primaryCalls.length, 1)
+  assert.equal(primaryCalls[0]![primaryCalls[0]!.indexOf('--on') + 1], 'gpu-box')
+  assert.ok(!primaryCalls[0]!.includes('--environment'))
+
+  // 2. When --on is refused by host, automatically falls back to --environment
+  const fallbackCalls: string[][] = []
+  const fallbackRes = await dispatchProposal(
+    async (args) => {
+      fallbackCalls.push(args)
+      if (args.includes('--on')) {
+        return envelope({ sent: false, refused: true, reason: '--on is not supported on this host' })
+      }
+      return envelope({ sent: true })
+    },
+    {
+      id: 'prop-fallback',
+      bot: 'data-bot',
+      title: 'Run eval',
+      prompt: 'Execute eval benchmark.',
+      environment: 'gpu-box'
+    }
+  )
+  assert.deepEqual(fallbackRes, { dispatched: true })
+  assert.equal(fallbackCalls.length, 2)
+  assert.equal(fallbackCalls[0]![fallbackCalls[0]!.indexOf('--on') + 1], 'gpu-box')
+  assert.ok(!fallbackCalls[0]!.includes('--environment'))
+  assert.equal(fallbackCalls[1]![fallbackCalls[1]!.indexOf('--environment') + 1], 'gpu-box')
+  assert.ok(!fallbackCalls[1]!.includes('--on'))
+
+  // 3. Unrelated runtime failure (e.g. timeout) does NOT double-send via fallback
+  const timeoutCalls: string[][] = []
+  const timeoutRes = await dispatchProposal(
+    async (args) => {
+      timeoutCalls.push(args)
+      throw new Error('orca timed out after 15000 ms')
+    },
+    {
+      id: 'prop-timeout',
+      bot: 'data-bot',
+      title: 'Run eval',
+      prompt: 'Execute eval benchmark.',
+      environment: 'gpu-box'
+    }
+  )
+  assert.deepEqual(timeoutRes, { dispatched: false, reason: 'orca timed out after 15000 ms' })
+  assert.equal(timeoutCalls.length, 1)
 })

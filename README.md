@@ -16,7 +16,11 @@ Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a
       - In wide views (`>= 680 px` or `.pmoboard` custom editor tab): automatically expands into full **Status Columns** (`Needs you` | `In progress` | `Waiting` | `Planned` | optional `Done (7d)`) with a clean toggle to **Swimlane × Status Matrix**.
     - **`PMO` / `提案`**: 3-part executive PMO briefing (**In Progress** mainline status, **Next Steps & Watchlist** dismissible follow-ups, and optional **Dispatchable Tasks** with 4-second undo countdown, immediate **Send now**, **Dismiss / Restore**, prompt preview, and **Open Bot Chat**).
   - **Micro Health Pill (~24 px)**: single-line live status (`2 active · 1 idle WT` / `在跑 2 · 闲置WT 1`) with click-to-expand worker & idle-worktree drawer, compact `7d` Done toggle, and collapsible bot/search filter strip.
-  - **One-Click Wide Board**: click the expand icon in the top bar (or **`+` → PMO Kanban Board**) to open a full-width `.pmoboard` custom editor tab alongside a collapsible PMO proposals bar.
+  - **One-Click Wide Board & Detachable Window**: click the expand icon in the top bar (or **`+` → PMO Kanban Board**) to open a full-width `.pmoboard` custom editor tab alongside a collapsible PMO proposals bar — and drag the `.pmoboard` tab into a standalone Orca window whenever you want a dedicated board view.
+- **Orca `>=1.4.300` Sidebar & Rail Integration**:
+  - **Instant-Return Kept Panel (`whenHidden: "keep"`)**: preserves scroll position, expanded cards, and unsent drafts across sidebar switches with zero frame-side polling loops (relies on worker pushes + light visible-only relative-time ticks).
+  - **Left-Aligned Status Bar Badge (`alignment: "left"`)**: sits cleanly at the bottom-left beneath Orca's left App rail with a live Needs-you counter.
+  - **Optional Left-Rail `Tasks` Shortcut Bridge (`replaces: "view.tasks"`)**: clicking **Tasks** in the left rail (or running its shortcut) opens PMO Kanban directly; toggle **Settings → Plugins → PMO Kanban → Open PMO Kanban from Tasks** (`interceptTasksView`, on by default) off at any time to pass straight through to Orca's built-in Tasks view.
 - **Universal PMO Proposals Protocol (`PmoFeed` v1)**:
   - Works out of the box both locally and across **paired remote Orca servers** with zero SSH or network configuration.
   - Supports **two discovery sources** (loaded off the critical path in the background, strictly capped `<= 128 KiB`):
@@ -37,13 +41,13 @@ Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a
 
 ## Install
 
-Requires Orca `>=1.4.265` with at least one bot.
+Requires Orca `>=1.4.300` with at least one bot.
 
 ```sh
 orca plugin install liujin112/orca-pmo-kanban
 ```
 
-Once enabled, open **PMO Kanban** in the right sidebar (or click the **PMO** counter in the status bar).
+Once enabled, open **PMO Kanban** from the right sidebar, the bottom-left **PMO** status bar counter, or the left-rail **Tasks** shortcut (controlled by `interceptTasksView` in plugin Settings).
 
 ## PMO Proposals Protocol (`PmoFeed` v1)
 
@@ -117,7 +121,7 @@ Have any local or paired-server bot maintain an open item whose title starts wit
 
 - `inProgress`, `followUps`, and `proposals[].rationale` are all optional (backward-compatible with existing v1 feeds), and `proposals` may be `[]` when no background tasks need dispatching.
 - `environment` on each proposal is optional — when omitted, PMO Kanban automatically resolves the target bot's local or paired-server environment from discovered bots (`orca bot list`).
-- Clicking **Dispatch / 派发** starts a 4-second undo countdown (with **Undo** and **Send now**) and dispatches via `orca orchestration send --to bot:<bot> --type handoff --subject '<title>' --body '<prompt>'` (passing `--environment <env>` / `--on <env>` for paired servers). A proposal id is sent at most once, even when the sidebar and the wide board both dispatch it.
+- Clicking **Dispatch / 派发** starts a 4-second undo countdown (with **Undo** and **Send now**) and dispatches via `orca orchestration send --to bot:<bot> --type handoff --subject '<title>' --body '<prompt>'` (passing `--on <env>` for paired servers, with automatic `--environment <env>` fallback). A proposal id is sent at most once, even when the sidebar and the wide board both dispatch it.
 
 ### Option 2: Local JSON File (`pmoFeedPath`)
 
@@ -163,14 +167,16 @@ Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `s
 
 ## 中文快速上手
 
-1. **安装插件**（需 Orca `>=1.4.265`）：
+1. **安装插件**（需 Orca `>=1.4.300`）：
 
    ```sh
    orca plugin install liujin112/orca-pmo-kanban
    ```
 
-2. **窄侧边栏优先体验**：
-   - 顶部单行切换 **待办 / 泳道 / 提案** 三个标签页，右上角集成 **刷新 / 宽屏打开 (`.pmoboard`) / 泳道配置**。
+2. **窄侧边栏优先体验 & Orca `>=1.4.300` 原生集成**：
+   - 顶部单行切换 **待办 / 泳道 / 提案** 三个标签页，右上角集成 **刷新 / 宽屏打开 (`.pmoboard`) / 泳道配置**；`.pmoboard` 标签页也可直接拖出为独立窗口。
+   - **侧栏保活（`whenHidden: "keep"`）**：切换侧栏标签页时保留滚动位置、展开卡片与草稿，后台仅依赖 Worker 推送，无前端轮询负担。
+   - **左下角状态栏 & 左侧 `Tasks` 快捷入口**：`PMO` 计数徽章位于状态栏左下角（`alignment: "left"`），点击左侧栏 **Tasks** 即可直达 PMO 看板（可在插件设置中关闭 `interceptTasksView` 恢复 Orca 原生 Tasks 视图）。
    - **微健康状态胶囊**：单行显示 `在跑 N · 闲置WT M`，点击展开运行中 Agent 与空闲工作树列表；同行一键开关 `7天完成` 与筛选栏。
    - **泳道折叠视图**：在右侧窄栏自动切换为垂直可折叠泳道手风琴，无横向挤压；在宽屏 `.pmoboard` 标签页自动切换为完整 **状态列** / **泳道矩阵** 看板。
 3. **PMO 任务提案协议**：

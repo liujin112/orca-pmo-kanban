@@ -51,7 +51,10 @@ import {
   type GroupView
 } from './view'
 
-const REFRESH_EVERY_MS = 3 * 60_000
+/** Kept panels rely on worker pushes; returning to a stale panel triggers one light refresh. */
+const STALE_RETURN_REFRESH_MS = 60_000
+/** Light in-memory clock tick for relative ages when visible (zero worker RPCs or CLI calls). */
+const RELATIVE_TICK_MS = 60_000
 const WIDE_BREAKPOINT_PX = 680
 const SEEN_KEY = 'pmo:seen'
 const SWIMLANES_KEY = 'pmo:swimlanes'
@@ -1378,6 +1381,7 @@ type RowActions = {
 function Group({
   group,
   board,
+  now,
   showBot,
   actions,
   onToggle,
@@ -1385,6 +1389,7 @@ function Group({
 }: {
   group: GroupView
   board: Board
+  now: number
   showBot: boolean
   actions: RowActions
   onToggle: () => void
@@ -1407,7 +1412,7 @@ function Group({
                   item=${item}
                   room=${board.groups.find((entry) => entry.id === item.groupId)?.name ?? null}
                   avatar=${board.avatars[item.bot] ?? null}
-                  now=${board.loadedAt}
+                  now=${now}
                   showBot=${showBot}
                   expanded=${actions.expanded === key}
                   detail=${actions.details[key]}
@@ -1461,11 +1466,27 @@ export function App({
   const mainRef = useRef<HTMLElement | null>(null)
   const [containerWidth, setContainerWidth] = useState<number>(surface === 'editor' ? 1024 : 360)
   const isWide = surface === 'editor' || containerWidth >= WIDE_BREAKPOINT_PX
+  const wasZeroWidthRef = useRef(false)
+  const [clockNow, setClockNow] = useState<number>(() => Date.now())
+  const lastSyncAtRef = useRef<number>(0)
+  const loadingRef = useRef(false)
+  const refreshIfStaleRef = useRef<() => void>(() => undefined)
 
   useEffect(() => {
     const el = mainRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
-    const update = () => setContainerWidth(el.clientWidth || (surface === 'editor' ? 1024 : 360))
+    const update = () => {
+      const width = el.clientWidth
+      if (width <= 0) {
+        wasZeroWidthRef.current = true
+        return
+      }
+      setContainerWidth((prev) => (prev === width ? prev : width))
+      if (wasZeroWidthRef.current) {
+        wasZeroWidthRef.current = false
+        refreshIfStaleRef.current()
+      }
+    }
     update()
     const ro = new ResizeObserver(update)
     ro.observe(el)
@@ -1659,11 +1680,15 @@ export function App({
 
   async function refresh(attempt = 0, force = false): Promise<void> {
     clearTimeout(retry.current)
+    loadingRef.current = true
     setLoading(true)
     let retrying = false
     try {
       const method = force ? 'board.refresh' : 'board.load'
       const next = await orca.plugin.request(method, undefined, { timeoutMs: 25_000 })
+      const now = Date.now()
+      lastSyncAtRef.current = now
+      setClockNow(now)
       setOpenBoard(next)
       if (force) setDetails({})
       setError(null)
@@ -1680,7 +1705,17 @@ export function App({
       }
       setError(message)
     } finally {
-      if (!retrying) setLoading(false)
+      if (!retrying) {
+        loadingRef.current = false
+        setLoading(false)
+      }
+    }
+  }
+
+  refreshIfStaleRef.current = () => {
+    if (loadingRef.current) return
+    if (Date.now() - lastSyncAtRef.current >= STALE_RETURN_REFRESH_MS) {
+      void refresh(FIRST_READ_RETRIES)
     }
   }
 
@@ -1724,9 +1759,11 @@ export function App({
   }, [board, seenState])
 
   const [announce, setAnnounce] = useState<string | null>(null)
+  const announceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   function say(text: string): void {
+    clearTimeout(announceTimer.current)
     setAnnounce(text)
-    setTimeout(() => setAnnounce((current) => (current === text ? null : current)), 6_000)
+    announceTimer.current = setTimeout(() => setAnnounce((current) => (current === text ? null : current)), 6_000)
   }
 
   // Render-independent 4-second undo queue for Needs-you item answers (survives Phase B pushes!)
@@ -1949,8 +1986,12 @@ export function App({
   useEffect(() => {
     const subBoard = orca.plugin.on('board.changed', (next) => {
       clearTimeout(retry.current)
+      const now = Date.now()
+      lastSyncAtRef.current = now
+      setClockNow(now)
       setOpenBoard(next)
       setError(null)
+      loadingRef.current = false
       setLoading(false)
     })
     const subDone = orca.plugin.on('board.done.changed', (next) => {
@@ -1979,6 +2020,7 @@ export function App({
     const subscription = orca.plugin.on('item.focus', (request) => setFocus(request))
     return () => subscription.dispose()
   }, [])
+  const focusTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   useEffect(() => {
     if (focus === null || !board) return
     const allItems = [...board.items, ...(board.doneItems ?? [])]
@@ -1994,26 +2036,44 @@ export function App({
     setOpen((list) => (list.includes(key) ? list : [...list, key]))
     setUncapped((list) => (list.includes(key) ? list : [...list, key]))
     if (item.status === 'done') setShowDone(true)
+    clearTimeout(focusTimer.current)
     if (focus.unfold === false) {
       setSelected(k)
-      setTimeout(
+      focusTimer.current = setTimeout(
         () => document.querySelector<HTMLButtonElement>(`button.item[data-item-key="${CSS.escape(k)}"]`)?.focus(),
         100
       )
       return
     }
     if (expanded !== k) void toggleItem(item)
-    setTimeout(() => document.getElementById(`item-${item.number}`)?.scrollIntoView({ block: 'start' }), 100)
+    focusTimer.current = setTimeout(
+      () => document.getElementById(`item-${item.number}`)?.scrollIntoView({ block: 'start' }),
+      100
+    )
   }, [focus, board])
 
+  // Kept panels (`whenHidden: "keep"`) rely on worker pushes instead of frame-side polling loops:
+  // load once on mount, catch up lazily when the user returns to a stale panel, and tick relative
+  // timestamps locally at 1/min only when visible with non-zero layout width.
   useEffect(() => {
     void refresh()
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh(FIRST_READ_RETRIES)
-    }, REFRESH_EVERY_MS)
+    const onReturn = () => {
+      if (document.visibilityState === 'visible') refreshIfStaleRef.current()
+    }
+    const tick = setInterval(() => {
+      if (document.visibilityState === 'visible' && (mainRef.current?.clientWidth ?? 0) > 0) {
+        setClockNow(Date.now())
+      }
+    }, RELATIVE_TICK_MS)
+    window.addEventListener('focus', onReturn)
+    document.addEventListener('visibilitychange', onReturn)
     return () => {
-      clearInterval(timer)
+      clearInterval(tick)
       clearTimeout(retry.current)
+      clearTimeout(announceTimer.current)
+      clearTimeout(focusTimer.current)
+      window.removeEventListener('focus', onReturn)
+      document.removeEventListener('visibilitychange', onReturn)
     }
   }, [])
 
@@ -2196,6 +2256,7 @@ export function App({
     </main>`
   }
 
+  const displayNow = Math.max(board.loadedAt, clockNow)
   const doneWindowDays = board.doneWindowDays ?? 0
   const doneTotal = (board.doneItems ?? []).length
   const discoveredBots = allDiscoveredBots(board)
@@ -2234,7 +2295,7 @@ export function App({
       room=${board.groups.find((entry) => entry.id === item.groupId)?.name ?? null}
       avatar=${board.avatars[item.bot] ?? null}
       laneTag=${includeLaneTag ? laneTagFor(item) : null}
-      now=${board.loadedAt}
+      now=${displayNow}
       expanded=${rowActions.expanded === key}
       detail=${rowActions.details[key]}
       openNote=${rowActions.openNote?.key === key ? rowActions.openNote.text : null}
@@ -2277,7 +2338,7 @@ export function App({
                       item=${item}
                       room=${board.groups.find((entry) => entry.id === item.groupId)?.name ?? null}
                       avatar=${board.avatars[item.bot] ?? null}
-                      now=${board.loadedAt}
+                      now=${displayNow}
                       showBot=${view.bot === null}
                       expanded=${rowActions.expanded === key}
                       detail=${rowActions.details[key]}
@@ -2364,7 +2425,7 @@ export function App({
                               item=${item}
                               room=${board.groups.find((entry) => entry.id === item.groupId)?.name ?? null}
                               avatar=${board.avatars[item.bot] ?? null}
-                              now=${board.loadedAt}
+                              now=${displayNow}
                               showBot=${view.bot === null}
                               showStatusDot=${true}
                               expanded=${rowActions.expanded === key}
@@ -2548,6 +2609,7 @@ export function App({
     <${HealthStrip}
       health=${board.health}
       healthLoading=${healthLoading}
+      now=${displayNow}
       doneCount=${doneTotal}
       doneWindowDays=${doneWindowDays}
       doneLoading=${doneLoading}
@@ -2566,6 +2628,7 @@ export function App({
       isWide && activeTab !== 'pmo'
         ? html`<${PmoWideBar}
             payload=${proposalsState}
+            now=${displayNow}
             deliveryMap=${dispatchDeliveryMap}
             onOpenPmoTab=${() => changeTab('pmo')}
             onDispatch=${(proposal: PmoProposal) => dispatchQueueRef.current?.schedule(proposal.id, proposal)}
@@ -2655,6 +2718,7 @@ export function App({
         ? html`<${PmoView}
             payload=${proposalsState}
             loading=${proposalsLoading}
+            now=${displayNow}
             deliveryMap=${dispatchDeliveryMap}
             isWide=${isWide}
             onDispatch=${(proposal: PmoProposal) => dispatchQueueRef.current?.schedule(proposal.id, proposal)}
@@ -2678,6 +2742,7 @@ export function App({
                           key=${group.status}
                           group=${group}
                           board=${board}
+                          now=${displayNow}
                           showBot=${view.bot === null}
                           actions=${rowActions}
                           onToggle=${() => setOpen((list) => toggle(list, group.status))}

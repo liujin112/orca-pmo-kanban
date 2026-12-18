@@ -278,6 +278,7 @@ function ProposalCard({
 export function PmoView({
   payload,
   loading,
+  now: displayNow,
   deliveryMap,
   isWide = false,
   onDispatch,
@@ -289,6 +290,7 @@ export function PmoView({
 }: {
   payload: ProposalsPayload | null
   loading: boolean
+  now?: number
   deliveryMap: ReadonlyMap<string, DeliveryState>
   isWide?: boolean
   onDispatch: (proposal: PmoProposal) => void
@@ -300,7 +302,7 @@ export function PmoView({
 }) {
   const [dismissedOpen, setDismissedOpen] = useState(false)
   const strings = t().panel.pmo
-  const now = payload?.loadedAt ?? Date.now()
+  const now = Math.max(payload?.loadedAt ?? 0, displayNow ?? 0) || Date.now()
   const feed = payload?.feed ?? null
   const dispatched = payload?.dispatched ?? {}
   const dismissedSet = new Set(payload?.dismissed ?? [])
@@ -531,6 +533,7 @@ ${`\`\`\`pmo-proposals
 /** Slim collapsible PMO briefing bar displayed above wide `.pmoboard` Kanban views. */
 export function PmoWideBar({
   payload,
+  now: displayNow,
   deliveryMap,
   onOpenPmoTab,
   onDispatch,
@@ -540,6 +543,7 @@ export function PmoWideBar({
   onOpenBotChat
 }: {
   payload: ProposalsPayload | null
+  now?: number
   deliveryMap: ReadonlyMap<string, DeliveryState>
   onOpenPmoTab: () => void
   onDispatch: (proposal: PmoProposal) => void
@@ -560,7 +564,7 @@ export function PmoWideBar({
   )
   if (!pendingProposals.length && !activeFollowUps.length && !inProgress.length && !feed.alerts.length) return null
   const strings = t().panel.pmo
-  const now = payload?.loadedAt ?? Date.now()
+  const now = Math.max(payload?.loadedAt ?? 0, displayNow ?? 0) || Date.now()
 
   return html`<section class="pmo-wide-bar">
     <div class="pmo-wide-head">

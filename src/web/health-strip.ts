@@ -9,6 +9,7 @@ import type { WorkspaceHealth } from '../protocol'
 export function HealthStrip({
   health,
   healthLoading = false,
+  now: displayNow,
   doneCount,
   doneWindowDays,
   doneLoading = false,
@@ -24,6 +25,7 @@ export function HealthStrip({
 }: {
   health: WorkspaceHealth | undefined
   healthLoading?: boolean
+  now?: number
   doneCount: number
   doneWindowDays: number
   doneLoading?: boolean
@@ -39,7 +41,7 @@ export function HealthStrip({
 }) {
   const [drawerOpen, setDrawerOpen] = useState(false)
   const strings = t().panel.health
-  const now = health?.loadedAt ?? Date.now()
+  const now = Math.max(health?.loadedAt ?? 0, displayNow ?? 0) || Date.now()
   const activeWorkers = health?.activeWorkers ?? 0
   const idleWorktrees = health?.idleWorktrees ?? 0
   const pendingInitialHealth = healthLoading && !health
