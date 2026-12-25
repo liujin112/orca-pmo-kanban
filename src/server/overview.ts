@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { type Overview, type OverviewBot, type OverviewWorker, type WorkerState } from '../overview.ts'
 import { MAX_RPC_BYTES } from '../payload.ts'
-import { counters, dispatchId, readArk, type ArkData } from './ark.ts'
+import { counters, dispatchId, readArk, type ArkData, type WorkerUsage } from './ark.ts'
 
 type Read = <T>(args: string[], timeout: number) => Promise<T>
 type Bot = { id: string; name: string; agent?: string; self?: boolean; server?: { on: string } }
@@ -34,6 +34,7 @@ type Row = {
 }
 type Page = { worktrees: Row[]; truncated?: boolean; hostScope?: { omittedHostIds?: string[]; hostIds?: string[] } }
 type Item = {
+  id?: string
   dispatchId: string
   agent?: string
   title?: string
@@ -48,6 +49,8 @@ type Show = {
   dispatch?: {
     id: string
     assigneePaneKey?: string
+    followUpOf?: string
+    retryOfDispatchId?: string
     completedAt?: string
     dispatchedAt?: string
     progressNote?: string
@@ -55,6 +58,7 @@ type Show = {
   }
   worker?: { dispatchId: string; worktreeId?: string }
   projection?: { dispatchId: string; host?: { id?: string }; provider?: { model?: string } }
+  terminalResource?: { ownerDispatchId?: string; originDispatchId?: string; priorOwnerDispatchIds?: string[] }
   observation?: { agentWait?: unknown }
 }
 type Environment = { id: string; name: string }
@@ -69,6 +73,9 @@ type Detail = {
   progress: string | null
   progressAt: number | null
   waiting: boolean
+  origin: string | null
+  predecessors: string[]
+  conflict: boolean
 }
 type Live = { row: Row; agent: Agent; host: string; session: string | null }
 type Workspace = { id: string; hostId?: string | null }
@@ -150,7 +157,16 @@ async function readDetail(read: Read, i: Item, bot: Bot, fleet: Hosts): Promise<
   const pane = str(d.assigneePaneKey)
   // Orca changes the pane suffix between worker-show and ps; the session UUID stays fixed.
   const session = paneSession(pane)
+  const resource = data.terminalResource
+  const prior = Array.isArray(resource?.priorOwnerDispatchIds) ? resource.priorOwnerDispatchIds : []
   return {
+    // A replacement terminal may report the current dispatch as its origin.
+    // Use only references already present in this authorized response.
+    origin: str(resource?.originDispatchId),
+    predecessors: [...prior, d.followUpOf].flatMap((value) => str(value) ?? []),
+    conflict: Boolean(
+      conflict || d.retryOfDispatchId || (resource?.ownerDispatchId && resource.ownerDispatchId !== i.dispatchId)
+    ),
     target: host && !conflict && workspace ? { host, workspace } : null,
     pane,
     session,
@@ -199,14 +215,12 @@ function botUsage(ark: ArkData, id: string) {
   return b ? { ...counters(b), directTokens: b.directTokens, workerTokens: b.workerTokens } : null
 }
 
-function workerUsage(
-  ark: ArkData,
-  id: string,
+function dispatchUsage(
+  records: WorkerUsage[],
   dispatch: string | null,
   session: string | null,
   listed?: ReadonlySet<string>
 ) {
-  const records = ark.workers.filter((u) => u.botId === id)
   const u = unique(records.filter((u) => (dispatch ? u.dispatchId === dispatch : session && u.session === session)))
   // A session may outlive its dispatch. Never give a listed dispatch's tokens to
   // an additional ps row, even if the detailed dispatch lookup failed or conflicted.
@@ -216,6 +230,71 @@ function workerUsage(
 }
 
 type Group = { ref: Bot; bot: OverviewBot; live: Live[]; items: Item[]; canAttribute: boolean }
+
+// A work-list entity survives multiple dispatches. Its scoped daily total may
+// appear only on the unique current worker, never on a historical or ps-only row.
+function groupUsage(g: Group, ark: ArkData, details: Map<Item, Detail>) {
+  const rows = g.canAttribute ? ark.workers.filter((r) => r.botId === g.ref.id) : []
+  const totals = rows.filter((r) => r.workerId !== null)
+  const covered = new Set<string>()
+  const sessions = new Set<string>()
+  for (const t of totals) {
+    covered.add(t.dispatchId)
+    if (t.originDispatchId) covered.add(t.originDispatchId)
+    if (t.session) sessions.add(t.session)
+  }
+  for (const i of g.items) {
+    if (i.id && totals.some((t) => t.workerId === i.id)) covered.add(i.dispatchId)
+  }
+  // An overlapping old record must not be added beside a cumulative record.
+  const singles = rows.filter(
+    (r) => !r.workerId && !covered.has(r.dispatchId) && !(r.session && sessions.has(r.session))
+  )
+  function forItem(item: Item, session: string | null): OverviewWorker['usage'] {
+    const matches = item.id ? totals.filter((r) => r.workerId === item.id) : []
+    if (!matches.length) {
+      if (covered.has(item.dispatchId) || (session && sessions.has(session))) return null
+      return dispatchUsage(singles, item.dispatchId, session)
+    }
+    const u = unique(matches)
+    const detail = details.get(item)
+    if (!u || item.state !== 'working' || detail?.conflict) return null
+    if (g.items.some((i) => i !== item && i.id === item.id && isLive(i))) return null
+    if (u.session && session && u.session !== session) return null
+    const sid = u.session ?? session
+    if (
+      totals.some(
+        (r) =>
+          r !== u &&
+          (r.dispatchId === u.dispatchId ||
+            (sid && r.session === sid) ||
+            (u.originDispatchId && r.originDispatchId === u.originDispatchId))
+      )
+    )
+      return null
+    if (
+      g.items.some(
+        (i) =>
+          i !== item &&
+          i.id !== item.id &&
+          (i.dispatchId === u.dispatchId ||
+            i.dispatchId === u.originDispatchId ||
+            (sid && details.get(i)?.session === sid))
+      )
+    )
+      return null
+    if (
+      detail?.origin &&
+      u.originDispatchId &&
+      detail.origin !== u.originDispatchId &&
+      !detail.predecessors.includes(u.originDispatchId) &&
+      !detail.predecessors.includes(u.dispatchId)
+    )
+      return null
+    return { ...counters(u), scope: 'worker' }
+  }
+  return { singles, forItem }
+}
 
 function assignAgents(groups: Group[], rows: Row[], fleet: Hosts) {
   const sessions = new Map<string, Group | null>()
@@ -265,7 +344,8 @@ function assignAgents(groups: Group[], rows: Row[], fleet: Hosts) {
 }
 
 function buildWorkers(g: Group, details: Map<Item, Detail>, fleet: Hosts, ark: ArkData, targets: Map<string, Target>) {
-  const { bot, ref, live, items, canAttribute } = g
+  const { bot, live, items } = g
+  const usage = groupUsage(g, ark, details)
   const listed = new Set(items.map((i) => i.dispatchId))
   const used = new Set<Live>()
   let missingLive = false
@@ -304,7 +384,7 @@ function buildWorkers(g: Group, details: Map<Item, Detail>, fleet: Hosts, ark: A
       startedAt: timestamp(i.startedAt) ?? detail?.startedAt ?? null,
       finishedAt: detail?.finishedAt ?? null,
       stateClock: false,
-      usage: canAttribute ? workerUsage(ark, ref.id, i.dispatchId, detail?.session ?? match?.session ?? null) : null
+      usage: usage.forItem(i, detail?.session ?? match?.session ?? null)
     })
   }
 
@@ -341,8 +421,8 @@ function buildWorkers(g: Group, details: Map<Item, Detail>, fleet: Hosts, ark: A
       finishedAt: null,
       stateClock: true,
       usage:
-        canAttribute && !newerState && session && live.filter((a) => a.session === session).length === 1
-          ? workerUsage(ark, ref.id, null, session, listed)
+        !newerState && session && live.filter((a) => a.session === session).length === 1
+          ? dispatchUsage(usage.singles, null, session, listed)
           : null
     })
   }
@@ -507,16 +587,25 @@ export function createOverview(read: Read, usage = () => readArk(), now = Date.n
         g.bot.partial = true
         return
       }
-      const seen = new Set<string>()
+      const seen = new Map<string, Item>()
       for (const i of result.items) {
         const raw = str(i?.dispatchId)
         const id = raw && dispatchId(raw)
-        if (!id || seen.has(id)) {
+        if (!id) {
           g.bot.partial = true
           continue
         }
-        seen.add(id)
-        g.items.push({ ...i, dispatchId: id })
+        const existing = seen.get(id)
+        if (existing) {
+          g.bot.partial = true
+          // Two entities claim one dispatch. Keep the task visible but do not
+          // let the first row claim a worker total merely because it came first.
+          if (existing.id !== i.id) existing.id = undefined
+          continue
+        }
+        const item = { ...i, dispatchId: id }
+        seen.set(id, item)
+        g.items.push(item)
       }
     })
     const details = new Map<Item, Detail>()

@@ -462,3 +462,137 @@ test('a dispatch address and its bare id identify a single charge even with no s
     assert.equal(v.bots[0]!.workers[0]!.usage?.tokens, 40)
   }
 })
+
+const workerId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+const otherId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+const origin = 'ctx_000000000001'
+const previous = 'ctx_000000000002'
+const current = 'ctx_000000000003'
+const cumulative = { ...spend, scope: 'worker', workerId, originDispatchId: origin, dispatchId: previous }
+const continued = { ...dispatch, id: workerId, dispatchId: current }
+const original = { ...dispatch, id: workerId, dispatchId: origin, state: 'completed' }
+
+async function resumeCase({
+  workers = [cumulative],
+  items = [continued],
+  terminalOrigin = origin,
+  prior = [origin, previous],
+  sid = session,
+  denied = false,
+  noDetails = false,
+  retry = false,
+  agentRows = [home, sub]
+}: {
+  workers?: unknown[]
+  items?: Array<typeof dispatch & { id?: string }>
+  terminalOrigin?: string
+  prior?: string[]
+  sid?: string
+  denied?: boolean
+  noDetails?: boolean
+  retry?: boolean
+  agentRows?: unknown[]
+} = {}) {
+  const asked: string[] = []
+  const report = parseArk({ ...file, workers }, now)
+  const service = createOverview(
+    stub((args) => {
+      if (args[0] === 'worktree') return { worktrees: agentRows }
+      if (args[1] === 'work') {
+        if (denied) throw Error('denied')
+        return { botName: 'qa', items }
+      }
+      if (args[0] === 'orchestration') {
+        const id = args[3]!
+        asked.push(id)
+        if (noDetails) throw Error('denied')
+        return {
+          dispatch: {
+            id,
+            assigneePaneKey: 'structured-agent-session-' + sid + ':mock',
+            followUpOf: prior.at(-1),
+            retryOfDispatchId: retry ? previous : null
+          },
+          worker: { ...detail.worker, dispatchId: id },
+          terminalResource: { ownerDispatchId: id, originDispatchId: terminalOrigin, priorOwnerDispatchIds: prior },
+          projection: { ...detail.projection, dispatchId: id }
+        }
+      }
+      return { bots: [local] }
+    }),
+    async () => report
+  )
+  const result = await service.load()
+  assert.deepEqual(asked.sort(), denied ? [] : [...new Set(items.map((i) => i.dispatchId))].sort())
+  assert.equal(result.ark?.total.tokens, 80)
+  assert.equal(result.bots[0]?.usage?.tokens, 80)
+  for (const raw of [workerId, otherId, session, current, origin, previous])
+    assert.equal(JSON.stringify(result).includes(raw), false)
+  return result.bots[0]!.workers
+}
+
+test('a daily worker total follows its unique entity across dispatch changes and appears once outside history', async () => {
+  for (const opts of [
+    { items: [original, continued] },
+    { items: [continued, original], terminalOrigin: current, prior: [previous] },
+    { workers: [{ ...cumulative, originDispatchId: undefined }], items: [continued, original] },
+    { workers: [cumulative, { ...spend, dispatchId: origin }], items: [continued, original] },
+    { workers: [{ ...cumulative, dispatchId: current }], items: [continued, original], noDetails: true }
+  ]) {
+    const rows = await resumeCase(opts)
+    assert.deepEqual(
+      rows.map((w) => [w.state, w.usage?.scope, w.usage?.tokens]),
+      [
+        ['running', 'worker', 40],
+        ['done', undefined, undefined]
+      ]
+    )
+  }
+})
+
+test('worker-scoped tokens never follow an unrelated dispatch, reused session, unverified chain or ps fallback', async () => {
+  for (const opts of [
+    { items: [{ ...continued, id: otherId, dispatchId: previous }] },
+    { items: [{ ...continued, id: undefined, dispatchId: previous }] },
+    { items: [continued, { ...original, id: otherId }] },
+    { items: [continued, { ...continued, id: otherId }] },
+    { items: [continued, { ...continued, dispatchId: previous }] },
+    { items: [original] },
+    { workers: [cumulative, cumulative] },
+    { workers: [cumulative, { ...cumulative, workerId: otherId, dispatchId: 'ctx_other' }] },
+    { workers: [{ ...cumulative, workerId: 'bad/path' }] },
+    { workers: [{ ...cumulative, scope: 'something-else' }] },
+    { workers: [{ ...cumulative, workerId: undefined }] },
+    { terminalOrigin: 'ctx_conflict', prior: [] },
+    { sid: B },
+    { retry: true },
+    { denied: true },
+    { items: [] }
+  ]) {
+    const rows = await resumeCase(opts)
+    assert.ok(
+      rows.every((w) => w.usage === null),
+      JSON.stringify(opts)
+    )
+  }
+})
+
+test('same task names can mix scoped and ordinary accounting, including costs, without exposing identifiers', async () => {
+  const extra = { ...continued, id: otherId, dispatchId: 'ctx_other' }
+  const rows = await resumeCase({
+    items: [extra, continued],
+    noDetails: true,
+    agentRows: [home],
+    workers: [
+      { ...cumulative, costUsd: 0.04, costKind: 'actual' },
+      { ...spend, orcaSessionId: B, dispatchId: 'ctx_other', tokens: 7, costUsd: 0.02, costKind: 'estimate' }
+    ]
+  })
+  assert.deepEqual(
+    rows.sort(byCost).map((w) => [w.usage?.scope, w.usage?.tokens, w.usage?.costKind]),
+    [
+      ['worker', 40, 'actual'],
+      [undefined, 7, 'estimate']
+    ]
+  )
+})

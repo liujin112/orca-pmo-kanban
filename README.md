@@ -50,7 +50,7 @@ While visible the overview checks for updates every 30 seconds. The worker share
 
 **Optional Ark Quota** supplies `~/.cache/orca-ark-quota/overview-v1.json` on the machine running the plugin. PMO reads at most 1 MiB, requires a private directory and a mode-0600 file on POSIX, and checks the schema, timestamp, day and time zone. It hides data older than 15 minutes or from another reporting day. The file stays local. No usage data is written to the board document or plugin storage.
 
-The top total comes from Ark. Bot totals already include workers. Only a unique bot UUID and matching dispatch or session can attach usage to a worker. Missing values show a dash. Partial counts and estimates are labeled. Cost sorting places unpriced rows last within each group. Today’s turns require an explicit `rounds` counter. Without Ark the task list and decision controls still work.
+The top total comes from Ark. Bot totals already include workers. For a single dispatch, PMO matches the bot UUID and the unique dispatch or session. For a resumed worker, Ark may supply `scope: "worker"` with a stable `workerId` and an optional `originDispatchId`. The current worker shows that day's combined usage once, separate from the task. PMO checks the authorized work list and any available session and dispatch links. Conflicting identities or missing work-list access leave the worker total blank while preserving verified bot totals. Missing values show a dash. Partial counts and estimates are labeled. Cost sorting places unpriced rows last within each group. Today’s turns require an explicit `rounds` counter. Without Ark the task list and decision controls still work.
 
 ## Install
 
@@ -190,7 +190,7 @@ Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `s
    - 顶部可切换 **待办 / 泳道 / 提案 / 工作全景**。点右上角的放大按钮打开 `.pmoboard`，再选 **工作全景** 就能看到树。
    - 点 Bot 折叠分组。点任务打开工作区，点右侧箭头看详情。无法核实工作区时，页面会提示你检查连接。
    - 勾选 **只看活跃** 后，**等你决定** 仍会显示。答复后有 4 秒可以撤销。
-   - 有 Ark Quota 时，页面会显示今天的用量。Bot 合计已包括它的 Worker。没有数据就显示短横线，费用估算和部分统计会另加说明。
+   - 有 Ark Quota 时，页面会显示今天的用量。Bot 合计已包括它的 Worker。续跑后看「该 Worker 今日合计，含续跑」。这笔数只在当前 Worker 下显示一次。无法确认是同一位 Worker 时，只保留能核实的 Bot 合计。没有数据就显示短横线，费用估算和部分统计会另加说明。
    - **侧栏保活（`whenHidden: "keep"`）**：切换侧栏标签页时保留滚动位置、展开卡片与草稿，工作全景只在可见时每 30 秒刷新一次。
    - **左下角状态栏 & 左侧 `Tasks` 快捷入口**：`PMO` 计数徽章位于状态栏左下角（`alignment: "left"`），点击左侧栏 **Tasks** 即可直达 PMO 看板（可在插件设置中关闭 `interceptTasksView` 恢复 Orca 原生 Tasks 视图）。
    - **微健康状态胶囊**：单行显示 `在跑 N · 闲置WT M`，点击展开运行中 Agent 与空闲工作树列表；同行一键开关 `7天完成` 与筛选栏。

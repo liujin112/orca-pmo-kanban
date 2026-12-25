@@ -86,8 +86,9 @@ function WorkerCard({ worker: w, now, expired }: { worker: OverviewWorker; now: 
   const age = (w.stateClock ? s.current : s.duration) + ' ' + duration(w, now)
   const updated = w.progressAt ? s.ago + ' ' + new Date(w.progressAt).toLocaleString(t().locale) : null
   const start = w.startedAt && !w.stateClock ? s.start + ' ' + new Date(w.startedAt).toLocaleString(t().locale) : null
+  const cumulative = !expired && w.usage?.scope === 'worker'
   const used = usage(expired ? null : w.usage)
-  const more = [model, host, age, start, updated, s.today + ' ' + used].filter(Boolean).join(' · ')
+  const more = [model, host, age, start, updated, cumulative ? null : s.today + ' ' + used].filter(Boolean).join(' · ')
   return html`<article class=${`ov-leaf ov-${w.state}${detail ? ' expanded' : ''}`}>
     <button
       class="ov-task"
@@ -101,7 +102,7 @@ function WorkerCard({ worker: w, now, expired }: { worker: OverviewWorker; now: 
       >
       <span class="ov-note">${progress}</span>
       <span class="ov-meta"><span class="ov-tag">${model}</span><span>${age}</span></span>
-      ${!expired ? html`<span class="ov-spend">${s.today} ${used}</span>` : null}
+      ${!expired && !cumulative ? html`<span class="ov-spend">${s.today} ${used}</span>` : null}
     </button>
     <button
       class="ov-toggle"
@@ -113,6 +114,7 @@ function WorkerCard({ worker: w, now, expired }: { worker: OverviewWorker; now: 
       <span class="ov-arrow" />
     </button>
     ${detail ? html`<div class="ov-detail">${more}<button onClick=${open}>${s.open} ↗</button></div>` : null}
+    ${cumulative ? html`<div class="ov-worker-total"><span>${s.workerTotal}</span><b>${used}</b></div>` : null}
     ${result === 'failed' ? html`<div class="ov-error" role="alert">${s.noTarget}</div>` : null}
   </article>`
 }

@@ -115,6 +115,12 @@ main .top-actions { margin-inline-start:auto; }
 .ov-tag { max-width:100%; border-radius:5px; padding:2px 6px; }
 .ov-toggle { border:0; border-radius:0 9px 9px 0; background:none; display:grid; place-items:center; padding:0; }
 .ov-detail,.ov-error,.ov-warn { grid-column:1/-1; padding:5px 12px 10px; line-height:1.6; font-size:12px; }
+.ov-worker-total {
+  grid-column:1/-1; margin:0 10px; padding:7px 0 9px; border-top:1px solid var(--border);
+  display:flex; align-items:center; flex-wrap:wrap; gap:3px 12px; justify-content:space-between;
+  color:var(--muted-fg); font-size:12px; line-height:1.5;
+}
+.ov-worker-total b { color:var(--fg); font-weight:600; }
 .ov-detail button { display:block; padding:5px 0; color:var(--ov-blue); background:none; border:none; }
 .ov-error { color:var(--ov-red); }
 .ov-warn { color:var(--ov-orange); }

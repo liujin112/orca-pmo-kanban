@@ -6,7 +6,14 @@ import { join } from 'node:path'
 import { ARK_MAX_AGE, dayAt, type ArkState, type ArkSummary, type Usage } from '../overview.ts'
 
 type BotUsage = Usage & { botId: string; directTokens: number | null; workerTokens: number | null }
-type WorkerUsage = Usage & { botId: string; dispatchId: string; session: string | null; workspace: string | null }
+export type WorkerUsage = Usage & {
+  botId: string
+  dispatchId: string
+  session: string | null
+  workspace: string | null
+  workerId: string | null
+  originDispatchId: string | null
+}
 export type ArkData = {
   state: ArkState
   summary: ArkSummary | null
@@ -101,15 +108,27 @@ export function parseArk(input: unknown, now = Date.now()): ArkData {
         workerTokens: known ? worker : null
       }
     })
-    const workers = raw.workers.map((entry) => {
+    const workers = raw.workers.flatMap((entry): WorkerUsage[] => {
       const w = object(entry)
-      return {
-        ...usage(w),
-        botId: id(w.botId, uuid),
-        dispatchId: dispatchId(id(w.dispatchId, opaque)),
-        session: w.orcaSessionId == null ? null : id(w.orcaSessionId, opaque).replace(/^orca_session_id:/, ''),
-        workspace: w.worktreeId == null ? null : id(w.worktreeId, opaque)
-      }
+      // Unknown scopes and incomplete worker identities are never interpreted as
+      // legacy dispatches. Other verified counters, including the bot, stay usable.
+      const cumulative = w.scope === 'worker'
+      if (cumulative) {
+        if (typeof w.workerId !== 'string' || !uuid.test(w.workerId)) return []
+        if (w.originDispatchId != null && (typeof w.originDispatchId !== 'string' || !opaque.test(w.originDispatchId)))
+          return []
+      } else if (w.scope !== undefined || w.workerId != null || w.originDispatchId != null) return []
+      return [
+        {
+          ...usage(w),
+          workerId: cumulative ? id(w.workerId, uuid) : null,
+          originDispatchId: w.originDispatchId == null ? null : dispatchId(id(w.originDispatchId, opaque)),
+          botId: id(w.botId, uuid),
+          dispatchId: dispatchId(id(w.dispatchId, opaque)),
+          session: w.orcaSessionId == null ? null : id(w.orcaSessionId, opaque).replace(/^orca_session_id:/, ''),
+          workspace: w.worktreeId == null ? null : id(w.worktreeId, opaque)
+        }
+      ]
     })
     return {
       state: 'ready',

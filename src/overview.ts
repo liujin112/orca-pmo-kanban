@@ -35,7 +35,8 @@ export type OverviewWorker = {
   startedAt: number | null
   finishedAt: number | null
   stateClock: boolean
-  usage: Usage | null
+  // Across resumed dispatches, the amount belongs to the worker, not this task.
+  usage: (Usage & { scope?: 'worker' }) | null
 }
 
 export type OverviewBot = {
