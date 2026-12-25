@@ -96,6 +96,7 @@ main .top-actions { margin-inline-start:auto; }
 .ov-parent { border-color:color-mix(in srgb,var(--tone) 24%,var(--border)); }
 .ov-bot:nth-child(even) .ov-symbol { color:var(--ov-green); }
 .ov-bottom { grid-column:1/-1; font-size:12px; color:var(--muted-fg); line-height:1.55; }
+.ov-breakdown { border-top:1px solid var(--border); padding-top:6px; }
 .ov-children { padding:1px 0 0 22px; }
 .ov-leaf,.ov-children>.ov-fold { margin-top:9px; border-radius:10px; }
 .ov-leaf { display:grid; grid-template-columns:minmax(0,1fr) 28px; }

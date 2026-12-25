@@ -101,7 +101,7 @@ function WorkerCard({ worker: w, now, expired }: { worker: OverviewWorker; now: 
       >
       <span class="ov-note">${progress}</span>
       <span class="ov-meta"><span class="ov-tag">${model}</span><span>${age}</span></span>
-      ${!expired && w.usage ? html`<span class="ov-spend">${s.today} ${used}</span>` : null}
+      ${!expired ? html`<span class="ov-spend">${s.today} ${used}</span>` : null}
     </button>
     <button
       class="ov-toggle"
@@ -141,7 +141,10 @@ function Branch({ bot: b, options }: { bot: OverviewBot; options: Options }) {
   const main = [s.main, s.status[b.main], b.actualAgents.length ? s.actual + ' ' + b.actualAgents.join(', ') : null]
     .filter(Boolean)
     .join(' · ')
-  const usageTitle = [s.direct + ' ' + number(u?.directTokens), 'Worker ' + number(u?.workerTokens)].join(' · ')
+  const usageTitle = [
+    s.direct + ' ' + number(u?.directTokens),
+    'Worker ' + s.total + ' ' + number(u?.workerTokens)
+  ].join(' · ')
   return html`<section class=${`ov-bot ov-${mode}`}>
     <button
       class="ov-parent"
@@ -157,6 +160,7 @@ function Branch({ bot: b, options }: { bot: OverviewBot; options: Options }) {
         <span>${s.today} ${number(u?.rounds)} ${s.rounds} · ${usage(u)}</span>
         ${b.main !== 'done' ? html`<span>${main}</span>` : null}
       </span>
+      ${expanded && (u?.directTokens != null || u?.workerTokens != null) ? html`<span class="ov-bottom ov-breakdown">${usageTitle}</span>` : null}
     </button>
     ${
       expanded

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { type Overview, type OverviewBot, type OverviewWorker, type WorkerState } from '../overview.ts'
 import { MAX_RPC_BYTES } from '../payload.ts'
-import { counters, readArk, type ArkData } from './ark.ts'
+import { counters, dispatchId, readArk, type ArkData } from './ark.ts'
 
 type Read = <T>(args: string[], timeout: number) => Promise<T>
 type Bot = { id: string; name: string; agent?: string; self?: boolean; server?: { on: string } }
@@ -199,10 +199,18 @@ function botUsage(ark: ArkData, id: string) {
   return b ? { ...counters(b), directTokens: b.directTokens, workerTokens: b.workerTokens } : null
 }
 
-function workerUsage(ark: ArkData, id: string, dispatch: string | null, session: string | null) {
+function workerUsage(
+  ark: ArkData,
+  id: string,
+  dispatch: string | null,
+  session: string | null,
+  listed?: ReadonlySet<string>
+) {
   const records = ark.workers.filter((u) => u.botId === id)
   const u = unique(records.filter((u) => (dispatch ? u.dispatchId === dispatch : session && u.session === session)))
-  if (!u || (session && u.session && session !== u.session)) return null
+  // A session may outlive its dispatch. Never give a listed dispatch's tokens to
+  // an additional ps row, even if the detailed dispatch lookup failed or conflicted.
+  if (!u || listed?.has(u.dispatchId) || (session && u.session && session !== u.session)) return null
   if (records.filter((v) => v.dispatchId === u.dispatchId).length !== 1) return null
   return counters(u)
 }
@@ -258,12 +266,13 @@ function assignAgents(groups: Group[], rows: Row[], fleet: Hosts) {
 
 function buildWorkers(g: Group, details: Map<Item, Detail>, fleet: Hosts, ark: ArkData, targets: Map<string, Target>) {
   const { bot, ref, live, items, canAttribute } = g
+  const listed = new Set(items.map((i) => i.dispatchId))
   const used = new Set<Live>()
   let missingLive = false
   for (const i of items) {
     const detail = details.get(i) ?? null
     const target = detail?.target
-    const match =
+    const sameSession =
       target && detail
         ? unique(
             live.filter(
@@ -274,10 +283,14 @@ function buildWorkers(g: Group, details: Map<Item, Detail>, fleet: Hosts, ark: A
             )
           )
         : null
+    // A new turn can run on the same pane after the original dispatch has
+    // finished. Keep that live child visible without borrowing its title or agent.
+    const resumed = sameSession && !isLive(i) && ['running', 'waiting'].includes(agentState(sameSession.agent))
+    const match = resumed ? null : sameSession
     if (match) used.add(match)
     else if (isLive(i)) missingLive = true
     const key = opaqueKey(bot.key, 'dispatch', i.dispatchId)
-    if (target) targets.set(key, match ? liveTarget(match) : target)
+    if (target && !resumed) targets.set(key, match ? liveTarget(match) : target)
     const state = dispatchState(i, detail, match)
     bot.workers.push({
       key,
@@ -312,6 +325,9 @@ function buildWorkers(g: Group, details: Map<Item, Detail>, fleet: Hosts, ark: A
     const key = opaqueKey(bot.key, host, identity)
     if (bot.workers.some((w) => w.key === key)) continue
     targets.set(key, liveTarget(entry))
+    // A snapshot from before this state began cannot verify the current dispatch.
+    // The clock can disqualify a match, never establish one.
+    const newerState = (timestamp(agent.stateStartedAt) ?? 0) > (ark.summary?.at ?? 0)
     bot.workers.push({
       key,
       state,
@@ -325,8 +341,8 @@ function buildWorkers(g: Group, details: Map<Item, Detail>, fleet: Hosts, ark: A
       finishedAt: null,
       stateClock: true,
       usage:
-        canAttribute && session && live.filter((a) => a.session === session).length === 1
-          ? workerUsage(ark, ref.id, null, session)
+        canAttribute && !newerState && session && live.filter((a) => a.session === session).length === 1
+          ? workerUsage(ark, ref.id, null, session, listed)
           : null
     })
   }
@@ -493,12 +509,14 @@ export function createOverview(read: Read, usage = () => readArk(), now = Date.n
       }
       const seen = new Set<string>()
       for (const i of result.items) {
-        if (!str(i?.dispatchId) || seen.has(i.dispatchId)) {
+        const raw = str(i?.dispatchId)
+        const id = raw && dispatchId(raw)
+        if (!id || seen.has(id)) {
           g.bot.partial = true
           continue
         }
-        seen.add(i.dispatchId)
-        g.items.push(i)
+        seen.add(id)
+        g.items.push({ ...i, dispatchId: id })
       }
     })
     const details = new Map<Item, Detail>()

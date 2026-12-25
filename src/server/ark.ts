@@ -39,6 +39,11 @@ function id(v: unknown, pattern: RegExp) {
   check(typeof v === 'string' && pattern.test(v))
   return v
 }
+// The mail address adds "dispatch:" to the actual dispatch id. Keep ctx_ intact.
+export function dispatchId(value: string) {
+  return value.replace(/^dispatch:(?=ctx_[0-9a-f]{12}$)/, '')
+}
+
 function usage(input: unknown): Usage {
   const u = object(input ?? {})
   const tokens = value(u.tokens, true)
@@ -101,7 +106,7 @@ export function parseArk(input: unknown, now = Date.now()): ArkData {
       return {
         ...usage(w),
         botId: id(w.botId, uuid),
-        dispatchId: id(w.dispatchId, opaque),
+        dispatchId: dispatchId(id(w.dispatchId, opaque)),
         session: w.orcaSessionId == null ? null : id(w.orcaSessionId, opaque).replace(/^orca_session_id:/, ''),
         workspace: w.worktreeId == null ? null : id(w.worktreeId, opaque)
       }

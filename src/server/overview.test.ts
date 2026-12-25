@@ -346,3 +346,119 @@ test('same-number and same-name decisions have separate keys. Changed questions 
     true
   )
 })
+
+test('a resumed child stays visible and cannot claim the completed dispatch’s usage twice', async () => {
+  for (const lookup of ['available', 'unavailable', 'conflict']) {
+    const v = await createOverview(
+      stub((args) => {
+        if (args[0] === 'worktree')
+          return { worktrees: [home, { ...sub, agents: [{ ...child, taskTitle: 'New task' }] }] }
+        if (args[0] === 'orchestration') {
+          if (lookup === 'unavailable') throw Error('unavailable')
+          if (lookup === 'conflict')
+            return {
+              ...detail,
+              dispatch: { ...detail.dispatch, assigneePaneKey: 'structured-agent-session-' + B + ':other' }
+            }
+          return detail
+        }
+        if (args[1] === 'work')
+          return { botName: 'qa', items: [{ ...dispatch, title: 'Old task', state: 'completed' }] }
+        return { bots: [local] }
+      }),
+      readUsage
+    ).load()
+    const rows = v.bots[0]!.workers
+    assert.deepEqual(
+      rows.map((w) => [w.state, w.title, w.usage?.tokens ?? null]),
+      [
+        ['running', 'New task', null],
+        ['done', 'Old task', lookup === 'conflict' ? null : 40]
+      ],
+      lookup
+    )
+  }
+})
+
+test('a new dispatch on the same session does not inherit an earlier dispatch bill', async () => {
+  const v = await createOverview(
+    stub((args) => {
+      if (args[0] === 'worktree') return { worktrees: [home, sub] }
+      if (args[0] === 'orchestration')
+        return {
+          ...detail,
+          dispatch: { ...detail.dispatch, id: args[3] },
+          worker: { ...detail.worker, dispatchId: args[3] },
+          projection: { ...detail.projection, dispatchId: args[3] }
+        }
+      if (args[1] === 'work')
+        return {
+          botName: 'qa',
+          items: [
+            { ...dispatch, dispatchId: 'ctx_new' },
+            { ...dispatch, state: 'completed' }
+          ]
+        }
+      return { bots: [local] }
+    }),
+    readUsage
+  ).load()
+  assert.deepEqual(
+    v.bots[0]!.workers.map((w) => [w.state, w.usage?.tokens ?? null]),
+    [
+      ['running', null],
+      ['done', 40]
+    ]
+  )
+  assert.equal(v.bots[0]!.usage?.tokens, 80)
+  assert.equal(v.ark?.total.tokens, 80)
+})
+
+test('session-only attribution accepts both Orca address forms but rejects later states and reused sessions', async () => {
+  for (const raw of [session, 'orca_session_id:' + session]) {
+    for (const address of [session, 'orca_session_id:' + session]) {
+      for (const mode of ['single', 'newer', 'reused']) {
+        const record = { ...spend, orcaSessionId: raw }
+        const workers = mode === 'reused' ? [record, { ...record, dispatchId: 'ctx_new' }] : [record]
+        const v = await createOverview(
+          stub((args) => {
+            if (args[0] === 'worktree')
+              return {
+                worktrees: [
+                  home,
+                  {
+                    ...sub,
+                    agents: [{ ...child, orcaSessionId: address, stateStartedAt: now + (mode === 'newer' ? 1 : -1) }]
+                  }
+                ]
+              }
+            if (args[1] === 'work') throw Error('denied')
+            return { bots: [local] }
+          }),
+          async () => parseArk({ ...file, workers }, now)
+        ).load()
+        assert.equal(v.bots[0]!.workers[0]!.usage?.tokens ?? null, mode === 'single' ? 40 : null)
+      }
+    }
+  }
+})
+
+test('a dispatch address and its bare id identify a single charge even with no session lookup', async () => {
+  const raw = 'ctx_000000000abc',
+    address = 'dispatch:' + raw
+  for (const [listId, fileId] of [
+    [raw, address],
+    [address, raw]
+  ]) {
+    const v = await createOverview(
+      stub((args) => {
+        if (args[0] === 'worktree') return { worktrees: [home] }
+        if (args[0] === 'orchestration') throw Error('unavailable')
+        if (args[1] === 'work') return { botName: 'qa', items: [{ ...dispatch, dispatchId: listId }] }
+        return { bots: [local] }
+      }),
+      async () => parseArk({ ...file, workers: [{ ...spend, dispatchId: fileId }] }, now)
+    ).load()
+    assert.equal(v.bots[0]!.workers[0]!.usage?.tokens, 40)
+  }
+})
