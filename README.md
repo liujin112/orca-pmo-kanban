@@ -40,7 +40,7 @@ Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a
   - Hard UTF-8 byte caps on every IPC payload (`board.load <= 512 KiB`, panel push `<= 240 KiB`, `board.proposals <= 128 KiB`, per-avatar cap `<= 48 KiB`).
 - **Native Localization**: English (`en`), Simplified Chinese (`zh` / `简体中文`), French (`fr`), and Korean (`ko`), auto-detected from system locale by default.
 
-## Work overview
+## Work overview in v0.3.0
 
 Open **Tasks** or the **PMO** badge at the lower left, then choose **Work overview**. Open a `.pmoboard` in the editor and select the same tab to see the tree. Click a bot to fold its workers. Hover over a task or use its chevron to read more. Clicking the task itself opens its workspace when Orca can identify it on the right host.
 
@@ -54,7 +54,9 @@ The top total comes from Ark. Bot totals already include workers. For a single d
 
 ## Install
 
-Requires Orca `>=1.4.300` with at least one bot.
+Requires Orca `>=1.4.300`. Ark Quota is optional.
+
+To update on a Mac, open **Orca → Settings → Plugins**, find **PMO Kanban** and select **Update** when offered. Git installs that follow version tags pick up `v0.3.0`. A Git install pinned to a specific commit stays pinned. The plugin ID, permissions and existing view settings are unchanged.
 
 ```sh
 orca plugin install liujin112/orca-pmo-kanban
@@ -180,7 +182,7 @@ Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `s
 
 ## 中文快速上手
 
-1. **安装插件**（需 Orca `>=1.4.300`）：
+1. **安装或更新插件**（需 Orca `>=1.4.300`）。在 Mac 上打开 Orca 的「设置 → 插件」，找到 **PMO Kanban**，有更新时点「更新」。使用 Git 版本标签安装的插件可以更新到 `v0.3.0`。锁定到具体提交的安装会保留原版本。首次安装可运行下面的命令。
 
    ```sh
    orca plugin install liujin112/orca-pmo-kanban

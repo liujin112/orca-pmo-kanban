@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "pmo-kanban",
   "name": "PMO Kanban",
-  "version": "0.2.3",
-  "description": "Narrow-sidebar-first multi-bot PMO Kanban & Proposals board in Orca with Inbox triage, collapsible workstream swimlanes, wide .pmoboard Kanban/Matrix view, PMO proposal dispatch, 7-day Done review, and real-time worktree health.",
+  "version": "0.3.0",
+  "description": "Track bot and worker activity, decisions and optional Ark usage in Work overview. Manage your Inbox, swimlanes and PMO proposals in the sidebar or a wide .pmoboard.",
   "author": {
     "name": "liujin112",
     "url": "https://github.com/liujin112"

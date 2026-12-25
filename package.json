@@ -1,6 +1,6 @@
 {
   "name": "orca-pmo-kanban",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "private": true,
   "scripts": {
     "typecheck": "node node_modules/typescript/bin/tsc -p .",
