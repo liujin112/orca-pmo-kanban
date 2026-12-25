@@ -1,7 +1,10 @@
 // Orca-native styling using Orca theme CSS variables (`--orca-*`): narrow-sidebar-first
 // (300px-380px) layout that scales cleanly to full-width `.pmoboard` custom editor tabs (>= 680px)
 // across both dark and light color schemes.
+import { OVERVIEW_CSS } from './overview-style'
+
 export const STYLES = `
+${OVERVIEW_CSS}
 :root {
   --surface: var(--orca-card, #171717);
   --canvas: var(--orca-background, #121212);

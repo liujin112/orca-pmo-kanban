@@ -11,6 +11,7 @@ import {
   compareDoneItems,
   DEFAULT_DONE_WINDOW_DAYS,
   isSnoozed,
+  itemKey,
   normalizeDoneWindowDays,
   toBotItem,
   toDoneBotItem,
@@ -42,6 +43,7 @@ import type {
   ProposalsPayload,
   WorkspaceHealth
 } from './protocol.ts'
+import { createOverview } from './server/overview.ts'
 import { botAvatars } from './server/avatars.ts'
 import { run } from './server/exec.ts'
 import { storedGroups, type StoredGroup } from './server/groups.ts'
@@ -299,6 +301,9 @@ export async function loadOpenBoard(
     runPool(bots, OPEN_PARALLEL, async ({ name: bot, environment }) => {
       try {
         const found = await openItems(runner, bot, environment, now)
+        if (names.filter((n) => n === bot).length > 1) {
+          for (const item of found.items) item.source = environment ?? 'local'
+        }
         const failure = found.cut ? { bot, reason: t().cutAt(PAGE * MAX_PAGES) } : null
         return { items: found.items, failure }
       } catch (error) {
@@ -358,9 +363,11 @@ export async function loadDoneItems(
     return { doneItems: [], doneWindowDays: days, loadedAt: now, loading: false }
   }
   const cutoffMs = now - days * DAY_MS
-  const perBot = await runPool(bots, DONE_PARALLEL, ({ name: bot, environment }) =>
-    recentDoneItems(runner, bot, cutoffMs, environment, now)
-  )
+  const perBot = await runPool(bots, DONE_PARALLEL, async ({ name: bot, environment }) => {
+    const items = await recentDoneItems(runner, bot, cutoffMs, environment, now)
+    if (bots.filter((b) => b.name === bot).length > 1) for (const item of items) item.source = environment ?? 'local'
+    return items
+  })
   const merged = perBot.flat()
   merged.sort(compareDoneItems)
   const doneWithGroups = withGroups(merged, stored, shown)
@@ -618,7 +625,8 @@ export async function answerItem(
   answers: readonly Answer[],
   alreadyAnswered: string | null = null,
   environment: Environment = null,
-  fallbackBot?: string
+  fallbackBot?: string,
+  expectedQuestion?: string | null
 ): Promise<{ sent: boolean; reason?: string; question?: string; bot?: string }> {
   const given = answers
     .map((answer) => ({ question: clean(answer.question), reply: clean(answer.reply).slice(0, MAX_REPLY) }))
@@ -632,6 +640,11 @@ export async function answerItem(
     return { sent: false, reason: t().noLongerNeedsYou }
   }
   const question = typeof item.question?.eventId === 'string' ? item.question.eventId : ''
+  if (
+    (fallbackBot && bot !== fallbackBot) ||
+    (expectedQuestion !== undefined && expectedQuestion !== (question || null))
+  )
+    return { sent: false, reason: t().noLongerNeedsYou }
   if (question && question === alreadyAnswered) return { sent: false, reason: t().alreadyAnswered(bot) }
   const title = typeof item.title === 'string' ? item.title : ''
   const delivered = await sendBotMail(runner, {
@@ -763,7 +776,7 @@ export type Snoozes = Record<string, number>
 export function withSnoozes(board: Board, snoozes: Snoozes, now: number): Board {
   const snoozedHere: number[] = []
   const items = board.items.map((item) => {
-    const until = snoozes[`${item.bot}:${item.number}`] ?? snoozes[String(item.number)]
+    const until = snoozes[itemKey(item)] ?? snoozes[String(item.number)]
     if (typeof until !== 'number' || until <= now) return item
     snoozedHere.push(item.number)
     return { ...item, snoozedUntil: Math.max(until, item.snoozedUntil ?? 0) }
@@ -780,7 +793,7 @@ export type Answered = Record<string, { question: string; at: number }>
  */
 export function withAnswers(board: Board, answered: Answered): Board {
   const items = board.items.map((item) => {
-    const sent = answered[`${item.bot}:${item.number}`] ?? answered[String(item.number)]
+    const sent = answered[itemKey(item)] ?? answered[String(item.number)]
     if (!sent || item.status !== 'needs_you' || item.questionId === null || sent.question !== item.questionId)
       return item
     return {
@@ -1682,8 +1695,23 @@ export function createBoardController(deps: BoardControllerDeps) {
     },
 
     /** Resolves which server owns an item/chat/bot using open + recent Done items. */
-    async where(key: Parameters<typeof environmentOf>[1]): Promise<Environment> {
+    async where(key: Parameters<typeof environmentOf>[1] & { source?: string }): Promise<Environment> {
       const board = latestRead ?? cachedSnapshot ?? (await refreshPhaseA().catch(() => null))
+      if (
+        key.source ||
+        (key.bot &&
+          (board?.allBots?.filter((name) => name === key.bot).length ?? 0) > 1 &&
+          (key.number !== undefined || key.chatId))
+      ) {
+        const matched = [...(board?.items ?? []), ...(latestDone?.doneItems ?? [])].filter(
+          (item) =>
+            item.bot === key.bot &&
+            item.source === key.source &&
+            (key.number !== undefined ? item.number === key.number : item.chatId === key.chatId)
+        )
+        if (!key.source || !matched?.length) throw new Error(t().noLongerNeedsYou)
+        return key.source === 'local' ? null : key.source
+      }
       return environmentOf(board, key, latestDone?.doneItems ?? [])
     }
   }
@@ -1699,6 +1727,7 @@ export function deactivate(): void {
 export default function activate(orca: OrcaWorkerApi): void {
   deactivate()
   const panelOpener = createPanelOpener(orcaCli)
+  const overview = createOverview((args, timeout) => cli(orcaCli, args, timeout))
 
   const controller = createBoardController({
     runner: orcaCli,
@@ -1773,6 +1802,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     return 'Refreshed PMO Kanban board.'
   })
 
+  orca.panels.handle('board.overview', (request) => overview.load(request?.force))
+  orca.panels.handle('overview.open', ({ key }) =>
+    overview.open(
+      key,
+      async () => {
+        const list = await orca.host.call('workspace.list', undefined)
+        return list.truncated ? [] : list.workspaces
+      },
+      (workspaceId) => orca.host.call('workspace.open', { workspaceId })
+    )
+  )
   orca.panels.handle('board.load', () => controller.getBoardForPanel())
   orca.panels.handle('board.refresh', () => controller.refreshForPanel())
   orca.panels.handle('board.done', (request) => controller.getDoneForPanel(Boolean(request?.force)))
@@ -1783,13 +1823,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('proposal.restore', ({ id }) => controller.restoreProposal(id))
   orca.panels.handle('board.openWide', () => openWideBoard(orcaCli, orca, panelOpener.resolveKey))
 
-  orca.panels.handle('item.answer', async ({ number, answers, bot }) => {
+  orca.panels.handle('item.answer', async ({ number, answers, bot, source, questionId }) => {
     const sent = await controller.readAnswered()
-    const compositeKey = bot ? `${bot}:${number}` : String(number)
+    const compositeKey = bot ? itemKey({ bot, number, source }) : String(number)
     const already = sent[compositeKey]?.question ?? sent[String(number)]?.question ?? null
-    const env = await controller.where({ bot, number })
+    let env: Environment = null
     try {
-      const result = await answerItem(orcaCli, number, answers, already, env, bot)
+      env = await controller.where({ bot, number, source })
+      const result = await answerItem(orcaCli, number, answers, already, env, bot, questionId)
       if (!result.sent) {
         orca.log(
           `item.answer refused (#${number}, bot=${bot ?? '?'}, env=${env ?? 'local'}): ${result.reason ?? 'unknown'}`
@@ -1801,7 +1842,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const openByComposite = new Map<string, string | null>()
         const openByNum = new Map<string, string | null>()
         for (const item of latestRead?.items ?? []) {
-          openByComposite.set(`${item.bot}:${item.number}`, item.questionId)
+          openByComposite.set(itemKey(item), item.questionId)
           openByNum.set(String(item.number), item.questionId)
         }
         const kept = Object.fromEntries(
@@ -1809,7 +1850,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             ([key, entry]) => openByComposite.get(key) === entry.question || openByNum.get(key) === entry.question
           )
         )
-        const saveKey = result.bot ? `${result.bot}:${number}` : compositeKey
+        const saveKey = result.bot ? itemKey({ bot: result.bot, number, source }) : compositeKey
         kept[saveKey] = { question: result.question, at: Date.now() }
         await orca.storage.set(ANSWERS_KEY, kept)
         if (latestRead) await controller.republishCurrent()
@@ -1823,10 +1864,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('item.snooze', async ({ number, until, bot }) => {
+  orca.panels.handle('item.snooze', async ({ number, until, bot, source }) => {
     const now = Date.now()
     const kept = Object.fromEntries(Object.entries(await controller.readSnoozes()).filter(([, end]) => end > now))
-    const key = bot ? `${bot}:${number}` : String(number)
+    const key = bot ? itemKey({ bot, number, source }) : String(number)
     if (until === null || until <= now) {
       delete kept[key]
       delete kept[String(number)]
@@ -1837,17 +1878,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     return controller.republishCurrent()
   })
 
-  orca.panels.handle('item.show', async ({ number, bot }) =>
-    showItem(orcaCli, number, await controller.where({ bot, number }))
+  orca.panels.handle('item.show', async ({ number, bot, source }) =>
+    showItem(orcaCli, number, await controller.where({ bot, number, source }))
   )
 
-  orca.panels.handle('chat.open', async ({ chatId, bot }) =>
+  orca.panels.handle('chat.open', async ({ chatId, bot, source }) =>
     openChat(
       orcaCli,
       (workspaceId) => orca.host.call('workspace.open', { workspaceId }),
       chatId,
       controller.getStoredGroups(),
-      await controller.where({ bot, chatId }),
+      await controller.where({ bot, chatId, source }),
       async () => (await orca.host.call('workspace.list', undefined)).workspaces
     )
   )

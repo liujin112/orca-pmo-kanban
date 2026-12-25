@@ -2,23 +2,24 @@
 
 A multi-bot PMO Kanban & Proposals plugin for [Orca](https://orca.dev), built on top of [`ablause/orca-bot-inbox`](https://github.com/ablause/orca-bot-inbox) (MIT License).
 
-Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with an ultra-compact single-row tab bar, a micro health pill, vertical collapsible swimlane accordions, and a dedicated **PMO Proposals** tab — and automatically expands into a full multi-column Kanban & Swimlane Matrix in wide containers (`>= 680 px` or a `.pmoboard` custom editor tab).
+Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a compact tab bar, a micro health pill, vertical collapsible swimlane accordions, and a dedicated **PMO Proposals** tab — and automatically expands into a full multi-column Kanban & Swimlane Matrix in wide containers (`>= 680 px` or a `.pmoboard` custom editor tab).
 
 ![PMO Kanban board organizing multi-bot items across status columns and workstream swimlanes](assets/cover.png)
 
 ## Features
 
 - **Narrow-Sidebar-First Layout + Wide `.pmoboard` Expansion**:
-  - **Single-Row Top Bar (~36 px)** with three crisp tabs and live numeric badges:
+  - **Four tabs** with live counts and controls that wrap in narrow panels.
     - **`Inbox` / `待办`**: fast Needs-you-first triage list (deadlines first, then oldest) with 2-line rows, inline multi-question replies, snooze, and linked PR chips.
     - **`Lanes` / `泳道`**:
       - In the narrow sidebar (`< 680 px`): **vertical collapsible swimlane accordion** (`[color dot] Lane Name` + `N needs · M active · K 7d`) with zero cramped horizontal column scrolling.
       - In wide views (`>= 680 px` or `.pmoboard` custom editor tab): automatically expands into full **Status Columns** (`Needs you` | `In progress` | `Waiting` | `Planned` | optional `Done (7d)`) with a clean toggle to **Swimlane × Status Matrix**.
     - **`PMO` / `提案`**: 3-part executive PMO briefing (**In Progress** mainline status, **Next Steps & Watchlist** dismissible follow-ups, and optional **Dispatchable Tasks** with 4-second undo countdown, immediate **Send now**, **Dismiss / Restore**, prompt preview, and **Open Bot Chat**).
+    - **`Work overview` / `工作全景`** shows a compact list in the sidebar and a collapsible tree in a wide board. Select `overview` as the plugin's default view or save that tab in a `.pmoboard` file.
   - **Micro Health Pill (~24 px)**: single-line live status (`2 active · 1 idle WT` / `在跑 2 · 闲置WT 1`) with click-to-expand worker & idle-worktree drawer, compact `7d` Done toggle, and collapsible bot/search filter strip.
   - **One-Click Wide Board & Detachable Window**: click the expand icon in the top bar (or **`+` → PMO Kanban Board**) to open a full-width `.pmoboard` custom editor tab alongside a collapsible PMO proposals bar — and drag the `.pmoboard` tab into a standalone Orca window whenever you want a dedicated board view.
 - **Orca `>=1.4.300` Sidebar & Rail Integration**:
-  - **Instant-Return Kept Panel (`whenHidden: "keep"`)**: preserves scroll position, expanded cards, and unsent drafts across sidebar switches with zero frame-side polling loops (relies on worker pushes + light visible-only relative-time ticks).
+  - **Instant-Return Kept Panel (`whenHidden: "keep"`)**: preserves scroll position, expanded cards, and unsent drafts across sidebar switches. The board receives worker pushes. The overview also refreshes while visible.
   - **Left-Aligned Status Bar Badge (`alignment: "left"`)**: sits cleanly at the bottom-left beneath Orca's left App rail with a live Needs-you counter.
   - **Optional Left-Rail `Tasks` Shortcut Bridge (`replaces: "view.tasks"`)**: clicking **Tasks** in the left rail (or running its shortcut) opens PMO Kanban directly; toggle **Settings → Plugins → PMO Kanban → Open PMO Kanban from Tasks** (`interceptTasksView`, on by default) off at any time to pass straight through to Orca's built-in Tasks view.
 - **Universal PMO Proposals Protocol (`PmoFeed` v1)**:
@@ -39,9 +40,23 @@ Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a
   - Hard UTF-8 byte caps on every IPC payload (`board.load <= 512 KiB`, panel push `<= 240 KiB`, `board.proposals <= 128 KiB`, per-avatar cap `<= 48 KiB`).
 - **Native Localization**: English (`en`), Simplified Chinese (`zh` / `简体中文`), French (`fr`), and Korean (`ko`), auto-detected from system locale by default.
 
+## Work overview in v0.3.0
+
+Open **Tasks** or the **PMO** badge at the lower left, then choose **Work overview**. Open a `.pmoboard` in the editor and select the same tab to see the tree. Click a bot to fold its workers. Hover over a task or use its chevron to read more. Clicking the task itself opens its workspace when Orca can identify it on the right host.
+
+**Needs your decision** uses the Inbox reply controls, including the four-second undo window. Active-only filtering leaves these questions visible. Green means running, orange needs input, red failed and gray finished. The board labels unknown states separately. Bot defaults and observed agents are distinct. A worker’s model, elapsed time, progress note and turn count can be unavailable. A state timer measures only the current state.
+
+While visible the overview checks for updates every 30 seconds. The worker shares concurrent requests, caches snapshots for 20 seconds and reuses completed dispatch lookups. It reads the authorized roster, environment selectors, workspace agents and bot work lists. Only listed dispatches can trigger a read-only `orchestration worker-show` query. If access is limited, explicit child sessions still appear, and the board marks incomplete coverage. A bot's main chat does not count as a worker. Older hosts, missing workspace identities, truncated pages and ambiguous matches can limit details or prevent opening a workspace.
+
+**Optional Ark Quota** supplies `~/.cache/orca-ark-quota/overview-v1.json` on the machine running the plugin. PMO reads at most 1 MiB, requires a private directory and a mode-0600 file on POSIX, and checks the schema, timestamp, day and time zone. It hides data older than 15 minutes or from another reporting day. The file stays local. No usage data is written to the board document or plugin storage.
+
+The top total comes from Ark. Bot totals already include workers. For a single dispatch, PMO matches the bot UUID and the unique dispatch or session. For a resumed worker, Ark may supply `scope: "worker"` with a stable `workerId` and an optional `originDispatchId`. The current worker shows that day's combined usage once, separate from the task. PMO checks the authorized work list and any available session and dispatch links. Conflicting identities or missing work-list access leave the worker total blank while preserving verified bot totals. Missing values show a dash. Partial counts and estimates are labeled. Cost sorting places unpriced rows last within each group. Today’s turns require an explicit `rounds` counter. Without Ark the task list and decision controls still work.
+
 ## Install
 
-Requires Orca `>=1.4.300` with at least one bot.
+Requires Orca `>=1.4.300`. Ark Quota is optional.
+
+To update on a Mac, open **Orca → Settings → Plugins**, find **PMO Kanban** and select **Update** when offered. Git installs that follow version tags pick up `v0.3.0`. A Git install pinned to a specific commit stays pinned. The plugin ID, permissions and existing view settings are unchanged.
 
 ```sh
 orca plugin install liujin112/orca-pmo-kanban
@@ -167,15 +182,18 @@ Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `s
 
 ## 中文快速上手
 
-1. **安装插件**（需 Orca `>=1.4.300`）：
+1. **安装或更新插件**（需 Orca `>=1.4.300`）。在 Mac 上打开 Orca 的「设置 → 插件」，找到 **PMO Kanban**，有更新时点「更新」。使用 Git 版本标签安装的插件可以更新到 `v0.3.0`。锁定到具体提交的安装会保留原版本。首次安装可运行下面的命令。
 
    ```sh
    orca plugin install liujin112/orca-pmo-kanban
    ```
 
 2. **窄侧边栏优先体验 & Orca `>=1.4.300` 原生集成**：
-   - 顶部单行切换 **待办 / 泳道 / 提案** 三个标签页，右上角集成 **刷新 / 宽屏打开 (`.pmoboard`) / 泳道配置**；`.pmoboard` 标签页也可直接拖出为独立窗口。
-   - **侧栏保活（`whenHidden: "keep"`）**：切换侧栏标签页时保留滚动位置、展开卡片与草稿，后台仅依赖 Worker 推送，无前端轮询负担。
+   - 顶部可切换 **待办 / 泳道 / 提案 / 工作全景**。点右上角的放大按钮打开 `.pmoboard`，再选 **工作全景** 就能看到树。
+   - 点 Bot 折叠分组。点任务打开工作区，点右侧箭头看详情。无法核实工作区时，页面会提示你检查连接。
+   - 勾选 **只看活跃** 后，**等你决定** 仍会显示。答复后有 4 秒可以撤销。
+   - 有 Ark Quota 时，页面会显示今天的用量。Bot 合计已包括它的 Worker。续跑后看「该 Worker 今日合计，含续跑」。这笔数只在当前 Worker 下显示一次。无法确认是同一位 Worker 时，只保留能核实的 Bot 合计。没有数据就显示短横线，费用估算和部分统计会另加说明。
+   - **侧栏保活（`whenHidden: "keep"`）**：切换侧栏标签页时保留滚动位置、展开卡片与草稿，工作全景只在可见时每 30 秒刷新一次。
    - **左下角状态栏 & 左侧 `Tasks` 快捷入口**：`PMO` 计数徽章位于状态栏左下角（`alignment: "left"`），点击左侧栏 **Tasks** 即可直达 PMO 看板（可在插件设置中关闭 `interceptTasksView` 恢复 Orca 原生 Tasks 视图）。
    - **微健康状态胶囊**：单行显示 `在跑 N · 闲置WT M`，点击展开运行中 Agent 与空闲工作树列表；同行一键开关 `7天完成` 与筛选栏。
    - **泳道折叠视图**：在右侧窄栏自动切换为垂直可折叠泳道手风琴，无横向挤压；在宽屏 `.pmoboard` 标签页自动切换为完整 **状态列** / **泳道矩阵** 看板。
@@ -190,6 +208,7 @@ PMO Kanban runs as a `trusted-worker` plugin so its Node worker can invoke the l
 
 - **Bot items & PMO discovery**: runs read-only `orca bot list`, `orca bot item list`, and `orca bot item show`. Never closes, edits, or reassigns items.
 - **Bot groups**: reads Orca's local `orchestration.db` in read-only mode to display Orca bot groups and jump to group conversations; never writes to it.
+- **Overview** reads `bot list`, `environment list`, `worktree ps`, `bot work list`, `orchestration worker-show` and the optional private Ark summary. The workspace button uses `workspace.list` and `workspace.open`.
 - **Worktree health**: runs read-only `orca worktree ps --since 24h --json` to display active workers and idle worktrees.
 - **Replies & proposal dispatch**: sends only explicit user-confirmed replies or dispatched proposals via `orca orchestration send --from plugin:pmo-kanban --type handoff` using safe argument arrays (no shell interpolation).
 - **Orca capabilities**: `workspace:read`, `workspace:write`, `agent:read`, `notifications:show`, `storage:own`, `settings:own`.

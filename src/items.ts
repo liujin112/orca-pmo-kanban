@@ -2,6 +2,11 @@
 import type { BotItem, Deadline, ItemStatus, LinkedPr, OpenItemStatus } from './protocol'
 import { language, t, type RelativeDay } from './i18n.ts'
 
+/** Retain legacy storage keys until a bot name needs disambiguation across hosts. */
+export function itemKey(item: Pick<BotItem, 'bot' | 'number' | 'source'>): string {
+  return item.source ? JSON.stringify([item.source, item.bot, item.number]) : `${item.bot}:${item.number}`
+}
+
 /** The open statuses, in the order the panel shows their groups. */
 export const STATUSES: readonly OpenItemStatus[] = ['needs_you', 'in_progress', 'waiting', 'planned']
 
