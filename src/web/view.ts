@@ -49,9 +49,10 @@ export type Choices = {
   showPmoCarriers?: boolean
 }
 
-/** Maps any stored/legacy `ViewMode` into the 3 primary tabs + wide-screen Lanes layout. */
+/** Maps any stored/legacy `ViewMode` into the primary tabs + wide-screen Lanes layout. */
 export function resolveTabState(mode: ViewMode): { tab: PrimaryTab; wideLayout: WideLanesLayout } {
   if (mode === 'inbox') return { tab: 'inbox', wideLayout: 'matrix' }
+  if (mode === 'overview') return { tab: 'overview', wideLayout: 'matrix' }
   if (mode === 'pmo') return { tab: 'pmo', wideLayout: 'matrix' }
   if (mode === 'kanban') return { tab: 'lanes', wideLayout: 'columns' }
   return { tab: 'lanes', wideLayout: 'matrix' }
@@ -60,6 +61,7 @@ export function resolveTabState(mode: ViewMode): { tab: PrimaryTab; wideLayout: 
 /** Encodes the active tab + wide layout back into a `.pmoboard`-compatible `ViewMode`. */
 export function toBoardDocView(tab: PrimaryTab, wideLayout: WideLanesLayout): ViewMode {
   if (tab === 'inbox') return 'inbox'
+  if (tab === 'overview') return 'overview'
   if (tab === 'pmo') return 'pmo'
   return wideLayout === 'columns' ? 'kanban' : 'swimlanes'
 }

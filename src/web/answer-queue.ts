@@ -1,7 +1,7 @@
 // Pure, render-independent 4-second undo & delivery queue used for Needs-you item answers and
 // PMO proposal dispatches. Timers live outside Preact component state so background Phase B pushes
 // (`board.done.changed`, `board.health.changed`, `board.changed`) never drop or reset active timers.
-import type { BotItem } from '../protocol'
+export { itemKey } from '../items'
 
 export const UNDO_MS = 4_000
 
@@ -11,11 +11,6 @@ export type QueueEntry<Payload> = {
   state: DeliveryState
   payload: Payload
   questionId: string | null
-}
-
-/** Stable composite item key preventing collisions between local and paired-server item numbers. */
-export function itemKey(item: Pick<BotItem, 'bot' | 'number'>): string {
-  return `${item.bot}:${item.number}`
 }
 
 export type TimerApi = {

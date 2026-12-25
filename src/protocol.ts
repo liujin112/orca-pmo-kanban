@@ -1,12 +1,14 @@
 // The panel / custom-editor <-> worker contract, declared once so worker and UI surfaces share it.
 export type OpenItemStatus = 'needs_you' | 'in_progress' | 'waiting' | 'planned'
 export type ItemStatus = OpenItemStatus | 'done'
-export type PrimaryTab = 'inbox' | 'lanes' | 'pmo'
+export type PrimaryTab = 'inbox' | 'lanes' | 'pmo' | 'overview'
 export type WideLanesLayout = 'columns' | 'matrix'
 export type ViewMode = PrimaryTab | 'kanban' | 'swimlanes'
 
 /** One bot item (open, or recently completed when fetched for the Done window). */
 export type BotItem = {
+  /** When bot names collide across paired hosts, carry the exact server selector. */
+  source?: string
   bot: string
   number: number
   status: ItemStatus
@@ -241,6 +243,8 @@ export type Board = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'board.overview': { input: { force?: boolean } | undefined; output: import('./overview').Overview }
+    'overview.open': { input: { key: string }; output: { opened: boolean } }
     /** Fast lean open items + metadata read through the `orca` CLI (instant from cache when available). */
     'board.load': { output: Board }
     /** Forces a fresh Phase A open-item read (and triggers background Done + Health refresh). */
@@ -265,9 +269,12 @@ declare module 'orca' {
     /** Opens the full-width `.pmoboard` custom editor tab from the narrow sidebar. */
     'board.openWide': { input: undefined; output: { opened: boolean; reason?: string } }
     /** One item's full content, as `orca bot item show` gives it. */
-    'item.show': { input: { number: number; bot?: string }; output: ItemDetail }
+    'item.show': { input: { number: number; bot?: string; source?: string }; output: ItemDetail }
     /** Shows the bot's workspace holding this chat, where the person answers. */
-    'chat.open': { input: { chatId: string; bot?: string }; output: { opened: boolean; reason?: string } }
+    'chat.open': {
+      input: { chatId: string; bot?: string; source?: string }
+      output: { opened: boolean; reason?: string }
+    }
     /** Opens a workspace/worktree by id from the health drawer. */
     'workspace.open': {
       input: { workspaceId: string; host?: string | null }
@@ -277,11 +284,17 @@ declare module 'orca' {
     'item.focus': { input: FocusRequest; output: { posted: boolean } }
     /** Sends the person's answers into the chat that owns the item, once the item still waits on them. */
     'item.answer': {
-      input: { number: number; answers: { question: string; reply: string }[]; bot?: string }
+      input: {
+        number: number
+        answers: { question: string; reply: string }[]
+        bot?: string
+        source?: string
+        questionId?: string | null
+      }
       output: { sent: boolean; reason?: string }
     }
     /** Sets an item aside until a time, or brings it back with null; kept in the plugin's own store. */
-    'item.snooze': { input: { number: number; until: number | null; bot?: string }; output: Board }
+    'item.snooze': { input: { number: number; until: number | null; bot?: string; source?: string }; output: Board }
   }
   interface PluginPanelEvents {
     'item.focus': FocusRequest

@@ -26,6 +26,7 @@ import type {
 import { plainText } from '../detail'
 import { countActivePmoItems } from '../proposals'
 import { createUndoQueue, itemKey, UNDO_MS, type DeliveryState, type QueueEntry } from './answer-queue'
+import { OverviewView } from './overview'
 import { HealthStrip } from './health-strip'
 import { parseInline, parseMarkdown, type Inline } from './markdown'
 import { PmoView, PmoWideBar } from './pmo-view'
@@ -1015,7 +1016,8 @@ function Row({
   const triage = !expanded && item.status === 'needs_you' && !isSnoozed(item, now)
   const ask = askOf(item)
   const strings = t().panel
-  const by = showBot ? (room ? strings.inGroup(item.bot, room) : item.bot) : room
+  const label = item.source ? item.bot + ' · ' + (item.source === 'local' ? t().overview.local : item.source) : item.bot
+  const by = showBot ? (room ? strings.inGroup(label, room) : label) : room
   const timeStamp = item.status === 'done' ? (item.closedAt ?? item.updatedAt ?? item.createdAt) : item.createdAt
   const chip = itemChip(item, now, expanded)
   const errorText = quick && typeof quick === 'object' ? quick.error : null
@@ -1448,7 +1450,7 @@ function Group({
 const toggle = (list: GroupKey[], status: GroupKey) =>
   list.includes(status) ? list.filter((s) => s !== status) : [...list, status]
 
-const VALID_TABS = new Set<PrimaryTab>(['inbox', 'lanes', 'pmo'])
+const VALID_TABS = new Set<PrimaryTab>(['inbox', 'lanes', 'pmo', 'overview'])
 const VALID_LAYOUTS = new Set<WideLanesLayout>(['columns', 'matrix'])
 
 export function App({
@@ -1527,6 +1529,8 @@ export function App({
   const [details, setDetails] = useState<Record<string, DetailState>>({})
   const [openNote, setOpenNote] = useState<{ key: string; text: string } | null>(null)
 
+  const [decisionsOpen, setDecisionsOpen] = useState(true)
+  const [overviewRefresh, setOverviewRefresh] = useState(0)
   const [activeTab, setActiveTab] = useState<PrimaryTab>(initialState.tab)
   const [wideLayout, setWideLayout] = useState<WideLanesLayout>(initialState.wideLayout)
   const [showDone, setShowDone] = useState<boolean>(initialShowDone ?? surface === 'editor')
@@ -1784,6 +1788,8 @@ export function App({
         const response = await orca.plugin.request('item.answer', {
           number: item.number,
           bot: item.bot,
+          source: item.source,
+          questionId: item.questionId,
           answers
         })
         if (response.sent) {
@@ -1903,7 +1909,7 @@ export function App({
     if (details[key]?.status === 'ready') return
     setDetails((all) => ({ ...all, [key]: { status: 'loading' } }))
     try {
-      const detail = await orca.plugin.request('item.show', { number: item.number, bot: item.bot })
+      const detail = await orca.plugin.request('item.show', { number: item.number, bot: item.bot, source: item.source })
       setDetails((all) => ({ ...all, [key]: { status: 'ready', detail } }))
     } catch (failure) {
       const reason = failure instanceof Error ? failure.message : String(failure)
@@ -1915,7 +1921,7 @@ export function App({
     if (!item.chatId) return
     const key = itemKey(item)
     try {
-      const answer = await orca.plugin.request('chat.open', { chatId: item.chatId, bot: item.bot })
+      const answer = await orca.plugin.request('chat.open', { chatId: item.chatId, bot: item.bot, source: item.source })
       setOpenNote(answer.opened ? null : { key, text: answer.reason ?? t().panel.chatNotOpened })
     } catch (failure) {
       setOpenNote({ key, text: failure instanceof Error ? failure.message : String(failure) })
@@ -1950,7 +1956,9 @@ export function App({
   async function snooze(item: BotItem, until: number | null): Promise<void> {
     if (until !== null) markSeen(item)
     try {
-      setOpenBoard(await orca.plugin.request('item.snooze', { number: item.number, until, bot: item.bot }))
+      setOpenBoard(
+        await orca.plugin.request('item.snooze', { number: item.number, until, bot: item.bot, source: item.source })
+      )
       if (until !== null) setExpanded(null)
     } catch (failure) {
       setOpenNote({ key: itemKey(item), text: failure instanceof Error ? failure.message : String(failure) })
@@ -2031,7 +2039,7 @@ export function App({
     setFocus(null)
     setScope(EVERY_BOT)
     setQuery('')
-    if (activeTab === 'pmo') setActiveTab('inbox')
+    if (activeTab === 'pmo' || activeTab === 'overview') setActiveTab('inbox')
     const key: GroupKey = isSnoozed(item, Date.now()) ? 'snoozed' : item.status
     setOpen((list) => (list.includes(key) ? list : [...list, key]))
     setUncapped((list) => (list.includes(key) ? list : [...list, key]))
@@ -2207,6 +2215,14 @@ export function App({
         <span>${strings.views.pmo}</span>
         ${activeProposalsCount > 0 ? html`<span class="tab-badge accent tabular">${activeProposalsCount}</span>` : null}
       </button>
+      <button
+        role="tab"
+        class=${`top-tab${activeTab === 'overview' ? ' active' : ''}`}
+        aria-selected=${activeTab === 'overview'}
+        onClick=${() => changeTab('overview')}
+      >
+        ${t().overview.title}
+      </button>
     </div>
 
     <div class="top-actions">
@@ -2216,7 +2232,10 @@ export function App({
         title=${strings.refresh}
         aria-disabled=${isRefreshing}
         aria-busy=${isRefreshing}
-        onClick=${() => !loading && void refresh(FIRST_READ_RETRIES, true)}
+        onClick=${() => {
+          if (activeTab === 'overview') setOverviewRefresh((n) => n + 1)
+          if (!loading) void refresh(FIRST_READ_RETRIES, true)
+        }}
       >
         <${Icon} name="refresh" size=${13} spin=${isRefreshing} />
       </button>
@@ -2261,7 +2280,8 @@ export function App({
   const doneTotal = (board.doneItems ?? []).length
   const discoveredBots = allDiscoveredBots(board)
   const filterActive = view.bot !== null || view.team !== null || query.trim().length > 0
-  const showFilterStrip = activeTab !== 'pmo' && (isWide || filterOpen || filterActive)
+  const panorama = activeTab === 'overview'
+  const showFilterStrip = !panorama && activeTab !== 'pmo' && (isWide || filterOpen || filterActive)
 
   const rowActions: RowActions = {
     expanded,
@@ -2278,6 +2298,36 @@ export function App({
     onToggle: toggleItem,
     onOpenChat: openChat,
     onSnooze: snooze
+  }
+
+  function renderDecisions() {
+    if (!board) return null
+    const waiting = board.items.filter(
+      (item) => item.status === 'needs_you' && !item.answeredAt && !isSnoozed(item, displayNow)
+    )
+    if (!waiting.length) return null
+    const uncappedAll = uncapped.includes('needs_you')
+    const rows = uncappedAll ? waiting : waiting.slice(0, 5)
+    const group: GroupView = {
+      status: 'needs_you',
+      label: t().overview.decisions,
+      count: waiting.length,
+      open: decisionsOpen,
+      rows,
+      hidden: waiting.length - rows.length,
+      canCollapse: uncappedAll && waiting.length > 5
+    }
+    return html`<div class="ov-decisions">
+      <${Group}
+        group=${group}
+        board=${board}
+        now=${displayNow}
+        showBot=${true}
+        actions=${rowActions}
+        onToggle=${() => setDecisionsOpen((v) => !v)}
+        onMore=${() => setUncapped((list) => toggle(list, 'needs_you'))}
+      />
+    </div>`
   }
 
   const laneTagFor = (item: BotItem): { name: string; color: string } | null => {
@@ -2605,27 +2655,29 @@ export function App({
 
   return html`<main ref=${mainRef} class=${isWide ? 'wide-main is-wide' : 'is-narrow'}>
     ${topBar}
-
-    <${HealthStrip}
-      health=${board.health}
-      healthLoading=${healthLoading}
-      now=${displayNow}
-      doneCount=${doneTotal}
-      doneWindowDays=${doneWindowDays}
-      doneLoading=${doneLoading}
-      doneLoaded=${doneState !== null}
-      showDone=${showDone}
-      showFilterControl=${!isWide && activeTab !== 'pmo'}
-      filterOpen=${filterOpen}
-      filterActive=${filterActive}
-      refreshing=${isRefreshing}
-      onToggleDone=${toggleShowDone}
-      onToggleFilter=${() => setFilterOpen(!filterOpen)}
-      onOpenWorkspace=${openWorkspace}
-    />
-
     ${
-      isWide && activeTab !== 'pmo'
+      panorama
+        ? null
+        : html`<${HealthStrip}
+            health=${board.health}
+            healthLoading=${healthLoading}
+            now=${displayNow}
+            doneCount=${doneTotal}
+            doneWindowDays=${doneWindowDays}
+            doneLoading=${doneLoading}
+            doneLoaded=${doneState !== null}
+            showDone=${showDone}
+            showFilterControl=${!isWide && activeTab !== 'pmo'}
+            filterOpen=${filterOpen}
+            filterActive=${filterActive}
+            refreshing=${isRefreshing}
+            onToggleDone=${toggleShowDone}
+            onToggleFilter=${() => setFilterOpen(!filterOpen)}
+            onOpenWorkspace=${openWorkspace}
+          />`
+    }
+    ${
+      !panorama && isWide && activeTab !== 'pmo'
         ? html`<${PmoWideBar}
             payload=${proposalsState}
             now=${displayNow}
@@ -2714,47 +2766,51 @@ export function App({
     }
     ${error ? html`<div class="notice danger" role="alert"><strong>${strings.refreshFailed}</strong>${error}</div>` : null}
     ${
-      activeTab === 'pmo'
-        ? html`<${PmoView}
-            payload=${proposalsState}
-            loading=${proposalsLoading}
-            now=${displayNow}
-            deliveryMap=${dispatchDeliveryMap}
-            isWide=${isWide}
-            onDispatch=${(proposal: PmoProposal) => dispatchQueueRef.current?.schedule(proposal.id, proposal)}
-            onUndoDispatch=${(id: string) => dispatchQueueRef.current?.undo(id)}
-            onSendNowDispatch=${(id: string) => void dispatchQueueRef.current?.sendNow(id)}
-            onDismiss=${(id: string) => void dismissProposal(id)}
-            onRestore=${(id: string) => void restoreProposal(id)}
-            onOpenBotChat=${(bot: string) => void openBotChatByName(bot)}
-          />`
-        : activeTab === 'inbox'
-          ? html`<div class="inbox-wrap">
-              ${
-                view.empty
-                  ? html`<div class="empty">
-                      <strong>${view.empty === 'filtered' ? strings.noneFiltered : strings.nothing}</strong>
-                      <span class="muted">${view.empty === 'filtered' ? strings.pickOther : strings.carryOn}</span>
-                    </div>`
-                  : view.groups.map(
-                      (group) =>
-                        html`<${Group}
-                          key=${group.status}
-                          group=${group}
-                          board=${board}
-                          now=${displayNow}
-                          showBot=${view.bot === null}
-                          actions=${rowActions}
-                          onToggle=${() => setOpen((list) => toggle(list, group.status))}
-                          onMore=${() => setUncapped((list) => toggle(list, group.status))}
-                        />`
-                    )
-              }
-              ${renderHiddenPmoToggle()}
-            </div>`
-          : isWide
-            ? renderWideLanesBoard()
-            : renderNarrowLanesAccordion()
+      panorama
+        ? html`<${OverviewView} compact=${surface === 'panel'} refresh=${overviewRefresh} now=${displayNow}>
+          ${renderDecisions()}
+        </${OverviewView}>`
+        : activeTab === 'pmo'
+          ? html`<${PmoView}
+              payload=${proposalsState}
+              loading=${proposalsLoading}
+              now=${displayNow}
+              deliveryMap=${dispatchDeliveryMap}
+              isWide=${isWide}
+              onDispatch=${(proposal: PmoProposal) => dispatchQueueRef.current?.schedule(proposal.id, proposal)}
+              onUndoDispatch=${(id: string) => dispatchQueueRef.current?.undo(id)}
+              onSendNowDispatch=${(id: string) => void dispatchQueueRef.current?.sendNow(id)}
+              onDismiss=${(id: string) => void dismissProposal(id)}
+              onRestore=${(id: string) => void restoreProposal(id)}
+              onOpenBotChat=${(bot: string) => void openBotChatByName(bot)}
+            />`
+          : activeTab === 'inbox'
+            ? html`<div class="inbox-wrap">
+                ${
+                  view.empty
+                    ? html`<div class="empty">
+                        <strong>${view.empty === 'filtered' ? strings.noneFiltered : strings.nothing}</strong>
+                        <span class="muted">${view.empty === 'filtered' ? strings.pickOther : strings.carryOn}</span>
+                      </div>`
+                    : view.groups.map(
+                        (group) =>
+                          html`<${Group}
+                            key=${group.status}
+                            group=${group}
+                            board=${board}
+                            now=${displayNow}
+                            showBot=${view.bot === null}
+                            actions=${rowActions}
+                            onToggle=${() => setOpen((list) => toggle(list, group.status))}
+                            onMore=${() => setUncapped((list) => toggle(list, group.status))}
+                          />`
+                      )
+                }
+                ${renderHiddenPmoToggle()}
+              </div>`
+            : isWide
+              ? renderWideLanesBoard()
+              : renderNarrowLanesAccordion()
     }
     ${
       modalOpen

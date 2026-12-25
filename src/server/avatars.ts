@@ -5,8 +5,8 @@
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, win32 } from 'node:path'
-import { MAX_AVATAR_DATA_URL_BYTES, MAX_TOTAL_AVATARS_BYTES, trimAvatars } from '../payload'
-import { readEnv } from './exec'
+import { MAX_AVATAR_DATA_URL_BYTES, MAX_TOTAL_AVATARS_BYTES, trimAvatars } from '../payload.ts'
+import { readEnv } from './exec.ts'
 
 const BOTS_DIR = join(homedir(), '.orca', 'bots')
 const MASCOT = /^mascot:([A-Z]\d)$/

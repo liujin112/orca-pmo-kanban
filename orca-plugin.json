@@ -104,8 +104,8 @@
         "description": "Initial tab when opening the PMO Kanban sidebar panel.",
         "type": "string",
         "default": "inbox",
-        "enum": ["inbox", "lanes", "pmo"],
-        "enumLabels": ["Inbox", "Lanes", "PMO"]
+        "enum": ["inbox", "lanes", "pmo", "overview"],
+        "enumLabels": ["Inbox", "Lanes", "PMO", "Work overview"]
       },
       {
         "key": "interceptTasksView",

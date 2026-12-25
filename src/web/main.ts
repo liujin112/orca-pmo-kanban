@@ -14,7 +14,7 @@ orca.on('theme', ({ colorScheme }) => document.documentElement.classList.toggle(
 const root = document.createElement('div')
 document.body.append(root)
 
-const VALID_VIEWS = new Set<ViewMode>(['inbox', 'lanes', 'pmo', 'kanban', 'swimlanes'])
+const VALID_VIEWS = new Set<ViewMode>(['inbox', 'lanes', 'pmo', 'overview', 'kanban', 'swimlanes'])
 
 async function draw(): Promise<void> {
   const [langSetting, viewSetting] = await Promise.all([
