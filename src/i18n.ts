@@ -327,7 +327,7 @@ const en = {
       idle: (count: number) => `${count} idle worktrees`,
       needsYou: (count: number) => `${count} needs you`,
       compactSummary: (active: number, idle: number) => `${active} active · ${idle} idle WT`,
-      doneCompact: (count: number, days: number) => `${days}d: ${count}`,
+      doneCompact: (count: number | string, days: number) => `${days}d: ${count}`,
       doneCompactLoading: (days: number) => `${days}d …`,
       activeWorkersTitle: 'Active workers',
       idleWorktreesTitle: 'Idle worktrees (24h)',

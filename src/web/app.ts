@@ -4,7 +4,7 @@
 // dedicated PMO Proposals tab with 4-second undo dispatch, Micro Health Pill, and reliable
 // single/multi-question Needs-you replies across local and paired remote Orca servers.
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact.mjs'
-import { targetOf, whenLabel } from '../items'
+import { compareItems, targetOf, whenLabel } from '../items'
 import { t } from '../i18n'
 import { matchSwimlane, resolveSwimlanesState, type StoredSwimlanes } from '../swimlanes'
 import type {
@@ -564,6 +564,13 @@ function waitLine(item: BotItem): string {
 
 const dayLabel = (at: number) => t().dayLabel(at)
 
+/** Who holds an item: the bot, with its host when another host has a bot of that name, and its group. */
+function holder(item: BotItem, room: string | null): string {
+  const host = item.source === 'local' ? t().overview.local : item.source
+  const bot = host ? `${item.bot} · ${host}` : item.bot
+  return room ? t().panel.inGroup(bot, room) : bot
+}
+
 type Answer = { question: string; reply: string }
 
 function Detail({
@@ -791,8 +798,7 @@ function Detail({
     </p>
     <section class="decision" aria-label=${asks ? strings.botAsks : strings.itemStands}>
       <p class="who">
-        <span class=${`dot ${item.status}`}></span
-        ><strong>${room ? strings.inGroup(item.bot, room) : item.bot}</strong> ${waitLine(item)}
+        <span class=${`dot ${item.status}`}></span><strong>${holder(item, room)}</strong> ${waitLine(item)}
       </p>
       ${
         asks
@@ -1027,8 +1033,7 @@ function Row({
   const triage = !expanded && item.status === 'needs_you' && !isSnoozed(item, now)
   const ask = askOf(item)
   const strings = t().panel
-  const label = item.source ? item.bot + ' · ' + (item.source === 'local' ? t().overview.local : item.source) : item.bot
-  const by = showBot ? (room ? strings.inGroup(label, room) : label) : room
+  const by = showBot ? holder(item, room) : room
   const timeStamp = item.status === 'done' ? (item.closedAt ?? item.updatedAt ?? item.createdAt) : item.createdAt
   const chip = itemChip(item, now, expanded)
   const errorText = quick && typeof quick === 'object' ? quick.error : null
@@ -1253,7 +1258,7 @@ function KanbanCard({
     >
       <div class="kcard-top">
         <${Avatar} name=${item.bot} src=${avatar} size=${20} />
-        <span class="kcard-bot clamp1">${room ? strings.inGroup(item.bot, room) : item.bot}</span>
+        <span class="kcard-bot clamp1">${holder(item, room)}</span>
         <span class="age tabular">${whenLabel(timeStamp, now)}</span>
       </div>
       <div class=${`kcard-title${expanded ? '' : ' clamp2'}`}>
@@ -2086,7 +2091,11 @@ export function App({
     const key: GroupKey = isSnoozed(item, Date.now()) ? 'snoozed' : item.status
     setOpen((list) => (list.includes(key) ? list : [...list, key]))
     setUncapped((list) => (list.includes(key) ? list : [...list, key]))
+    if (key === 'snoozed') setSnoozedShelfOpen(true)
     if (item.status === 'done') setShowDone(true)
+    const everything = buildSwimlanesView(board, { ...EVERY_BOT, showPmoCarriers }, customLanes, true)
+    const lane = everything.lanes.find((one) => one.byStatus[item.status].some((other) => itemKey(other) === k))
+    if (lane) setCollapsedLanes((all) => ({ ...all, [lane.id]: false }))
     clearTimeout(focusTimer.current)
     if (focus.unfold === false) {
       setSelected(k)
@@ -2313,7 +2322,8 @@ export function App({
 
   const displayNow = Math.max(board.loadedAt, clockNow)
   const doneWindowDays = board.doneWindowDays ?? 0
-  const doneTotal = (board.doneItems ?? []).length
+  const doneFound = (board.doneItems ?? []).length
+  const doneTotal = doneState?.truncated ? `${doneFound}+` : doneFound
   const discoveredBots = allDiscoveredBots(board)
   const unread = [
     ...board.failures,
@@ -2345,9 +2355,9 @@ export function App({
 
   function renderDecisions() {
     if (!board) return null
-    const waiting = board.items.filter(
-      (item) => item.status === 'needs_you' && !item.answeredAt && !isSnoozed(item, displayNow)
-    )
+    const waiting = board.items
+      .filter((item) => item.status === 'needs_you' && !item.answeredAt && !isSnoozed(item, displayNow))
+      .sort(compareItems)
     if (!waiting.length) return null
     const uncappedAll = uncapped.includes('needs_you')
     const rows = uncappedAll ? waiting : waiting.slice(0, 5)

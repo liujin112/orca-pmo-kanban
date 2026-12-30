@@ -270,24 +270,18 @@ export function enforceBoardBudget(board: Board, maxBytes = MAX_RPC_BYTES): Boar
 
 /** Guarantees a `DonePayload` stays capped to `MAX_DONE_ITEMS` and strictly `<= maxBytes` UTF-8 bytes. */
 export function enforceDoneBudget(payload: DonePayload, maxBytes = MAX_RPC_BYTES): DonePayload {
-  const capped = payload.doneItems.length > MAX_DONE_ITEMS
-  let current: DonePayload = {
-    ...payload,
-    doneItems: payload.doneItems.slice(0, MAX_DONE_ITEMS).map((item) => trimBotItem(item, false)),
-    ...(capped || payload.truncated ? { truncated: true } : {})
+  const keep = (doneItems: BotItem[]): DonePayload => {
+    const dropped = payload.doneItems.slice(doneItems.length).map((item) => item.bot)
+    const truncated = [...new Set([...(payload.truncated ?? []), ...dropped])]
+    return { ...payload, doneItems, ...(truncated.length ? { truncated } : {}) }
   }
-  if (utf8ByteLength(current) <= maxBytes) return current
+  const capped = payload.doneItems.slice(0, MAX_DONE_ITEMS)
+  const full = keep(capped.map((item) => trimBotItem(item, false)))
+  if (utf8ByteLength(full) <= maxBytes) return full
 
-  const compactItems = current.doneItems.map((item) => trimBotItem(item, true))
-  current = { ...current, doneItems: compactItems }
-  if (utf8ByteLength(current) <= maxBytes) return current
-
-  const fitted = fitPrefix(compactItems, maxBytes, (doneItems) => ({
-    ...current,
-    doneItems,
-    truncated: true
-  }))
-  return fitted.payload
+  const compactItems = capped.map((item) => trimBotItem(item, true))
+  const compact = keep(compactItems)
+  return utf8ByteLength(compact) <= maxBytes ? compact : fitPrefix(compactItems, maxBytes, keep).payload
 }
 
 /** Guarantees a `HealthPayload` stays strictly `<= maxBytes` UTF-8 bytes while preserving summary totals. */

@@ -134,8 +134,8 @@ export type DonePayload = {
   doneWindowDays: number
   loadedAt: number
   loading?: boolean
-  /** More was completed inside the window than is listed: the count is a floor. */
-  truncated?: boolean
+  /** Bots that completed more inside the window than is listed: their count is a floor. */
+  truncated?: string[]
   /** Bots whose history could not be read this time, with why; what the last read found stays listed. */
   failures?: Board['failures']
 }

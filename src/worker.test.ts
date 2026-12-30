@@ -667,7 +667,7 @@ test('a done history that cannot be read keeps what was listed, and a page cut i
   steady = { items: Array.from({ length: DONE_LIMIT }, (_, at) => row(100 + at, at)), nextCursor: 'more' }
   assert.equal((await read()).truncated, undefined)
   steady = { items: Array.from({ length: DONE_LIMIT }, (_, at) => row(100 + at, at / 10)), nextCursor: 'more' }
-  assert.equal((await read()).truncated, true)
+  assert.deepEqual((await read()).truncated, ['steady'])
 })
 
 test('loadWorkspaceHealth queries local + uncovered paired servers and degrades gracefully on error', async () => {

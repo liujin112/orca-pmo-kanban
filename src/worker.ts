@@ -365,13 +365,13 @@ export async function loadDoneItems(
   }
   const cutoffMs = now - days * DAY_MS
   const failures: Board['failures'] = []
-  let truncated = false
+  const truncated: string[] = []
   const perBot = await runPool(bots, DONE_PARALLEL, async ({ name: bot, environment }) => {
     const source = bots.filter((b) => b.name === bot).length > 1 ? (environment ?? 'local') : undefined
     try {
       const { items, cut } = await recentDoneItems(runner, bot, cutoffMs, environment, now)
       if (source) for (const item of items) item.source = source
-      truncated ||= cut
+      if (cut) truncated.push(bot)
       return items
     } catch (error) {
       failures.push({ bot, reason: error instanceof Error ? error.message : String(error) })
@@ -387,7 +387,7 @@ export async function loadDoneItems(
       doneWindowDays: days,
       loadedAt: now,
       loading: false,
-      ...(truncated ? { truncated } : {}),
+      ...(truncated.length ? { truncated } : {}),
       ...(failures.length ? { failures } : {})
     },
     MAX_RPC_BYTES
@@ -902,7 +902,7 @@ const doneFingerprint = (payload: DonePayload) =>
   JSON.stringify([
     payload.doneItems,
     payload.doneWindowDays,
-    Boolean(payload.truncated),
+    payload.truncated ?? [],
     payload.failures ?? [],
     Boolean(payload.loading)
   ])
