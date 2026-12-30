@@ -19,7 +19,7 @@ Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a
     - **`Work overview` / `工作全景`** shows a compact list in a narrow frame and a collapsible tree in a wide one. Select `overview` as the plugin's default view or save that tab in a `.pmoboard` file.
   - **Micro Health Pill (~24 px)**: single-line live status (`2 active · 1 idle WT` / `在跑 2 · 闲置WT 1`) with click-to-expand worker & idle-worktree drawer, compact `7d` Done toggle, and collapsible bot/search filter strip. Bots that need you come first, then bots with an agent running now, marked by a green dot.
   - **One-Click Wide Board & Detachable Window**: click the expand icon in the top bar (or **`+` → PMO Kanban Board**) to open a full-width `.pmoboard` custom editor tab alongside a collapsible PMO proposals bar — and drag the `.pmoboard` tab into a standalone Orca window whenever you want a dedicated board view.
-- **Card Motion**: an item that changes status glides to its new place, finished items fly to **Done** one after another, and the others close the gaps. Only news moves, so a refresh with the same data or a switch of tab or layout stays still, and clicks and keys work all the while. The card button at the top right of the board switches motion off and on, and so does **Settings → Plugins → PMO Kanban → Card motion** (`motion`, on by default). It is always off while your system asks for reduced motion.
+- **Card Motion**: an item that changes status glides to its new place, finished items fly to **Done** one after another, and the others close the gaps. Only news moves, so a refresh with the same data or a switch of tab or layout stays still. Keys work all the while. A click on a moving card is for that card and never for what it covers, and where a card flew by a moment ago it does nothing. The card button at the top right of the board switches motion off and on, and so does **Settings → Plugins → PMO Kanban → Card motion** (`motion`, on by default). It is always off while your system asks for reduced motion.
 - **Orca `>=1.4.300` Sidebar & Rail Integration**:
   - **Instant-Return Kept Panel (`whenHidden: "keep"`)**: preserves scroll position, expanded cards, and unsent drafts across sidebar switches. The board receives worker pushes and, while on screen, also asks once a minute. The overview also refreshes while visible.
   - **Left-Aligned Status Bar Badge (`alignment: "left"`)**: sits cleanly at the bottom-left beneath Orca's left App rail with a live Needs-you counter.
@@ -58,7 +58,7 @@ The top total comes from Ark. Bot totals already include workers. For a single d
 
 Requires Orca `>=1.4.300`. Ark Quota is optional.
 
-To update on a Mac, open **Orca → Settings → Plugins**, find **PMO Kanban** and select **Update** when offered. Git installs that follow version tags pick up `v0.4.0`. A Git install pinned to a specific commit stays pinned. The plugin ID, permissions and existing view settings are unchanged.
+To update on a Mac, open **Orca → Settings → Plugins**, find **PMO Kanban** and select **Update** when offered. Git installs that follow version tags pick up `v0.4.1`. A Git install pinned to a specific commit stays pinned. The plugin ID, permissions and existing view settings are unchanged.
 
 ```sh
 orca plugin install liujin112/orca-pmo-kanban
@@ -184,7 +184,7 @@ Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `s
 
 ## 中文快速上手
 
-1. **安装或更新插件**（需 Orca `>=1.4.300`）。在 Mac 上打开 Orca 的「设置 → 插件」，找到 **PMO Kanban**，有更新时点「更新」。使用 Git 版本标签安装的插件可以更新到 `v0.4.0`。锁定到具体提交的安装会保留原版本。首次安装可运行下面的命令。
+1. **安装或更新插件**（需 Orca `>=1.4.300`）。在 Mac 上打开 Orca 的「设置 → 插件」，找到 **PMO Kanban**，有更新时点「更新」。使用 Git 版本标签安装的插件可以更新到 `v0.4.1`。锁定到具体提交的安装会保留原版本。首次安装可运行下面的命令。
 
    ```sh
    orca plugin install liujin112/orca-pmo-kanban
@@ -199,7 +199,7 @@ Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `s
    - **左下角状态栏 & 左侧 `Tasks` 快捷入口**：`PMO` 计数徽章位于状态栏左下角（`alignment: "left"`），点击左侧栏 **Tasks** 即可直达 PMO 看板（可在插件设置中关闭 `interceptTasksView` 恢复 Orca 原生 Tasks 视图）。
    - **微健康状态胶囊**：单行显示 `在跑 N · 闲置WT M`，点击展开运行中 Agent 与空闲工作树列表；同行一键开关 `7天完成` 与筛选栏。筛选栏里等你处理的 Bot 排最前，其次是正在运行的 Bot（带绿点）。
    - **泳道视图跟随实际宽度**：窄于 680 px 时是垂直可折叠泳道手风琴，每条泳道写明各状态的数量；达到 680 px（侧栏或 `.pmoboard` 标签页，包括独立竖屏）时自动切换为完整 **状态列** / **泳道矩阵** 看板，各列始终放得下，无需横向拖动。
-   - **卡片动效**：事项换状态时，卡片会滑到新位置；完成的依次飞进「已完成」，其余卡片补上空位。只有数据真的变了才会动，刷新、切换标签页或布局时画面不动，也不影响点击和键盘。点看板右上角的卡片图标可以关闭或开启，也可以在「设置 → 插件 → PMO Kanban → Card motion」里改，默认开启。系统设置了「减少动态效果」时不会播放。
+   - **卡片动效**：事项换状态时，卡片会滑到新位置；完成的依次飞进「已完成」，其余卡片补上空位。只有数据真的变了才会动，刷新、切换标签页或布局时画面不动。键盘一直可用。点移动中的卡片，点到的就是这张卡片，不会点到它盖住的内容；卡片刚飞过的位置，那一下点击不会触发任何操作。点看板右上角的卡片图标可以关闭或开启，也可以在「设置 → 插件 → PMO Kanban → Card motion」里改，默认开启。系统设置了「减少动态效果」时不会播放。
    - **近期完成**：排在未完成事项下方，按剩余高度多列铺开，点「展开其余 N 项」看全部；宽度达到 1280 px 的横屏单板放在最右一列。数量写成 `30+` 表示完成的比列出的多。
 3. **PMO 任务提案协议**：
    - 零配置跨主机：任意机器人创建标题以 `[PMO]` 开头的事项，并在评论或描述中附上 ` ```pmo-proposals ` JSON 代码块即可自动发现（跨配对远程服务器无需 SSH）。
