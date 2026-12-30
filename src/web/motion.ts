@@ -179,10 +179,15 @@ export function isMeant(frames: readonly Frame[], press: Press): boolean {
   )
   if (flewBy) return false
   const lately = since(BLINK_MS)
-  // a card is itself all the way, and what is inside it has only just come under the pointer
-  if (lately.some(({ cards }) => press.key !== undefined && cards.get(press.key)?.flies)) return !press.inside
+  const under = ({ cards }: Frame) => [...cards].filter(([, { box }]) => covers(box, press))
+  // a card that flies is itself all the way, though not for a press from before it came, which a busy page gets to late;
+  // and what is inside it has only just come under the pointer
+  if (lately.some(({ cards }) => press.key !== undefined && cards.get(press.key)?.flies)) {
+    const shown = under(since(0)[0]!)
+    return !press.inside && shown.some(([key, { flies }]) => key === press.key && (flies || shown.length === 1))
+  }
   // of cards that slide, the one it hits has been there for a while and alone; what is inside has not moved at all
-  const there = lately.map(({ cards }) => [...cards].filter(([, { box }]) => covers(box, press)))
+  const there = lately.map(under)
   if (there.some((cards) => cards.length > 1 || cards[0]?.[0] !== press.key)) return false
   const [first, ...later] = there.flatMap((cards) => cards.map(([, { box }]) => box))
   const still = later.every(({ left, top }) => Math.abs(left - first!.left) + Math.abs(top - first!.top) < 1)

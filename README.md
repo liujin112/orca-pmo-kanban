@@ -58,7 +58,7 @@ The top total comes from Ark. Bot totals already include workers. For a single d
 
 Requires Orca `>=1.4.300`. Ark Quota is optional.
 
-To update on a Mac, open **Orca → Settings → Plugins**, find **PMO Kanban** and select **Update** when offered. Git installs that follow version tags pick up `v0.4.2`. A Git install pinned to a specific commit stays pinned. The plugin ID, permissions and existing view settings are unchanged.
+To update on a Mac, open **Orca → Settings → Plugins**, find **PMO Kanban** and select **Update** when offered. Git installs that follow version tags pick up `v0.4.3`. A Git install pinned to a specific commit stays pinned. The plugin ID, permissions and existing view settings are unchanged.
 
 ```sh
 orca plugin install liujin112/orca-pmo-kanban
@@ -184,7 +184,7 @@ Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `s
 
 ## 中文快速上手
 
-1. **安装或更新插件**（需 Orca `>=1.4.300`）。在 Mac 上打开 Orca 的「设置 → 插件」，找到 **PMO Kanban**，有更新时点「更新」。使用 Git 版本标签安装的插件可以更新到 `v0.4.2`。锁定到具体提交的安装会保留原版本。首次安装可运行下面的命令。
+1. **安装或更新插件**（需 Orca `>=1.4.300`）。在 Mac 上打开 Orca 的「设置 → 插件」，找到 **PMO Kanban**，有更新时点「更新」。使用 Git 版本标签安装的插件可以更新到 `v0.4.3`。锁定到具体提交的安装会保留原版本。首次安装可运行下面的命令。
 
    ```sh
    orca plugin install liujin112/orca-pmo-kanban
