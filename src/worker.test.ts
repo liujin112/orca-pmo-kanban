@@ -137,7 +137,10 @@ test('the first read notifies nothing; later, one arrival names its bot and seve
   const a = item({ number: 1, bot: 'Cofounder', title: 'Choisir' })
   const b = item({ number: 2, bot: 'Release Manager' })
   assert.deepEqual(arrivals(null, [a]), [])
-  assert.deepEqual(arrivals(new Map([[1, 'Cofounder']]), [a, b]), [b])
+  assert.deepEqual(arrivals(new Map([['Cofounder:1', 'Cofounder']]), [a, b]), [b])
+  // each host numbers its own items: the same number on another one is news
+  const twin = item({ number: 1, bot: 'Cofounder', source: 'build-mac' })
+  assert.deepEqual(arrivals(new Map([['Cofounder:1', 'Cofounder']]), [a, twin]), [twin])
   assert.deepEqual(notificationOf([a]), { title: 'Cofounder a besoin de toi', body: '1 Choisir' })
   assert.deepEqual(notificationOf([a, b]), {
     title: "2 nouvelles cartes t'attendent",
@@ -158,13 +161,13 @@ test('an unreadable bot keeps its items known, so its answer is no flood, and th
   const b = item({ number: 2, bot: 'Broken' })
   const known = nextKnown(
     new Map([
-      [1, 'Cofounder'],
-      [2, 'Broken']
+      ['Cofounder:1', 'Cofounder'],
+      ['Broken:2', 'Broken']
     ]),
     [a],
     ['Broken']
   )
-  assert.deepEqual([...known.keys()], [1, 2])
+  assert.deepEqual([...known.keys()], ['Cofounder:1', 'Broken:2'])
   assert.deepEqual(arrivals(known, [a, b]), [])
   assert.deepEqual(attentionLine([a], ['Broken']), {
     text: 'PMO 1+',
@@ -619,6 +622,54 @@ test('done window fetches at most one bounded page per bot and filters to recent
   assert.deepEqual(noDone.doneItems, [])
 })
 
+test('a done history that cannot be read keeps what was listed, and a page cut inside the window says so', async () => {
+  const { loadDoneItems, DONE_LIMIT } = await import('./worker')
+  const bots = ['steady', 'flaky'].map((name) => ({ id: name, name, environment: null }))
+  const row = (number: number, daysAgo: number) => ({
+    number,
+    status: 'done',
+    title: `Shipped ${number}`,
+    createdAt: NOW - 20 * DAY,
+    closedAt: NOW - daysAgo * DAY,
+    lastActivityAt: NOW - daysAgo * DAY
+  })
+  let down = false
+  let steady = { items: [row(1, 1)], nextCursor: null as string | null }
+  const read = async (previous?: Awaited<ReturnType<typeof loadDoneItems>>) =>
+    loadDoneItems(
+      async (args) => {
+        if (!args.includes('flaky')) return envelope(steady)
+        if (down) throw new Error('timed out')
+        return envelope({ items: [row(2, 2), row(3, 6)] })
+      },
+      bots,
+      7,
+      [],
+      [],
+      down ? NOW + 2 * DAY : NOW,
+      previous?.doneItems
+    )
+  const first = await read()
+  assert.deepEqual(
+    first.doneItems.map((one) => one.number),
+    [1, 2, 3]
+  )
+  assert.deepEqual([first.failures, first.truncated], [undefined, undefined])
+  down = true
+  const second = await read(first)
+  // two days later 3 has left the window; 2 is still known although its bot did not answer
+  assert.deepEqual(
+    second.doneItems.map((one) => one.number),
+    [1, 2]
+  )
+  assert.deepEqual(second.failures, [{ bot: 'flaky', reason: 'timed out' }])
+  // a full page that reaches past the window lists everything; one that ends inside it does not
+  steady = { items: Array.from({ length: DONE_LIMIT }, (_, at) => row(100 + at, at)), nextCursor: 'more' }
+  assert.equal((await read()).truncated, undefined)
+  steady = { items: Array.from({ length: DONE_LIMIT }, (_, at) => row(100 + at, at / 10)), nextCursor: 'more' }
+  assert.equal((await read()).truncated, true)
+})
+
 test('loadWorkspaceHealth queries local + uncovered paired servers and degrades gracefully on error', async () => {
   const { loadWorkspaceHealth } = await import('./worker')
   const calls: string[][] = []
@@ -778,6 +829,47 @@ test('two-phase progressive refresh delivers open items immediately even when Do
   assert.ok(boardPushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_POST_BYTES))
   assert.ok(donePushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_POST_BYTES))
   assert.ok(healthPushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_POST_BYTES))
+})
+
+test('a board on screen is told once that Orca stopped answering, and again when it is back', async () => {
+  const { createBoardController } = await import('./worker')
+  let clock = NOW
+  let down = false
+  const pushes: { items: { number: number }[]; error?: string }[] = []
+  const controller = createBoardController({
+    runner: async (args) => {
+      if (down) throw new Error('Orca is not reachable')
+      if (args[1] === 'list') return envelope({ bots: [{ name: 'frontend-bot' }] })
+      if (args.includes('--status') || args[0] === 'worktree') return envelope({ items: [], worktrees: [] })
+      return envelope({ items: [{ number: 11, status: 'needs_you', title: 'Open', createdAt: NOW }] })
+    },
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage: memoryStorage(),
+    onBoardChanged: (board) => pushes.push(board),
+    onDoneChanged: () => undefined,
+    onHealthChanged: () => undefined,
+    now: () => clock
+  })
+  const poll = async () => {
+    clock += 45_000
+    await controller.refreshBackground('poll')
+  }
+  await controller.getBoardForPanel()
+  pushes.length = 0
+  down = true
+  await poll()
+  await poll()
+  down = false
+  await poll()
+  await poll()
+  assert.deepEqual(
+    pushes.map((push) => [push.items.length, push.error]),
+    [
+      [1, 'Orca is not reachable'],
+      [1, undefined]
+    ]
+  )
 })
 
 test('instant cached snapshot paint returns immediately while coalescing concurrent background refreshes', async () => {

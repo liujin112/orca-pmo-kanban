@@ -195,27 +195,27 @@ async function openItems(
 
 /**
  * Fetches at most ONE bounded page (`--status done --limit 30`) of recently completed items for a
- * bot, keeping only items closed/updated inside the configured Done window. Never throws so a Done
- * fetch glitch never breaks open items.
+ * bot, keeping only items closed/updated inside the configured Done window. `cut` when the page ends
+ * before the window does: the CLI lists the latest activity first, and nothing closes after it.
  */
-export async function recentDoneItems(
+async function recentDoneItems(
   runner: Runner,
   bot: string,
   cutoffMs: number,
-  environment: Environment = null,
-  now = Date.now()
-): Promise<BotItem[]> {
-  try {
-    const args = ['bot', 'item', 'list', '--bot', bot, '--status', 'done', '--limit', String(DONE_LIMIT)]
-    const result = await cli<{ items?: unknown[] }>(runner, onServer(args, environment), DONE_TIMEOUT_MS)
-    const done: BotItem[] = []
-    for (const raw of result.items ?? []) {
-      const item = toDoneBotItem(bot, raw as RawItem, cutoffMs, now)
-      if (item) done.push(item)
-    }
-    return done
-  } catch {
-    return []
+  environment: Environment,
+  now: number
+): Promise<{ items: BotItem[]; cut: boolean }> {
+  const args = ['bot', 'item', 'list', '--bot', bot, '--status', 'done', '--limit', String(DONE_LIMIT)]
+  const result = await cli<{ items?: RawItem[]; nextCursor?: unknown }>(
+    runner,
+    onServer(args, environment),
+    DONE_TIMEOUT_MS
+  )
+  const rows = result.items ?? []
+  const last = rows.at(-1)?.lastActivityAt
+  return {
+    items: rows.flatMap((raw) => toDoneBotItem(bot, raw, cutoffMs, now) ?? []),
+    cut: typeof result.nextCursor === 'string' && typeof last === 'number' && last >= cutoffMs
   }
 }
 
@@ -348,7 +348,7 @@ export async function loadOpenBoard(
 /**
  * Phase B Done enrichment: fetches at most one bounded page (`--status done --limit 30`) per bot
  * across discovered bots, filters to `doneWindowDays`, sorts newest closed first, and enforces
- * the strict RPC byte budget.
+ * the strict RPC byte budget. A bot that cannot be read keeps what `previous` listed for it.
  */
 export async function loadDoneItems(
   runner: Runner = orcaCli,
@@ -356,17 +356,27 @@ export async function loadDoneItems(
   doneWindowDays = DEFAULT_DONE_WINDOW_DAYS,
   stored: readonly StoredGroup[] = [],
   shown: readonly BotGroup[] = [],
-  now = Date.now()
+  now = Date.now(),
+  previous: readonly BotItem[] = []
 ): Promise<DonePayload> {
   const days = normalizeDoneWindowDays(doneWindowDays, 0)
   if (days <= 0 || !bots.length) {
     return { doneItems: [], doneWindowDays: days, loadedAt: now, loading: false }
   }
   const cutoffMs = now - days * DAY_MS
+  const failures: Board['failures'] = []
+  let truncated = false
   const perBot = await runPool(bots, DONE_PARALLEL, async ({ name: bot, environment }) => {
-    const items = await recentDoneItems(runner, bot, cutoffMs, environment, now)
-    if (bots.filter((b) => b.name === bot).length > 1) for (const item of items) item.source = environment ?? 'local'
-    return items
+    const source = bots.filter((b) => b.name === bot).length > 1 ? (environment ?? 'local') : undefined
+    try {
+      const { items, cut } = await recentDoneItems(runner, bot, cutoffMs, environment, now)
+      if (source) for (const item of items) item.source = source
+      truncated ||= cut
+      return items
+    } catch (error) {
+      failures.push({ bot, reason: error instanceof Error ? error.message : String(error) })
+      return previous.filter((item) => item.bot === bot && item.source === source && (item.closedAt ?? 0) >= cutoffMs)
+    }
   })
   const merged = perBot.flat()
   merged.sort(compareDoneItems)
@@ -376,7 +386,9 @@ export async function loadDoneItems(
       doneItems: doneWithGroups,
       doneWindowDays: days,
       loadedAt: now,
-      loading: false
+      loading: false,
+      ...(truncated ? { truncated } : {}),
+      ...(failures.length ? { failures } : {})
     },
     MAX_RPC_BYTES
   )
@@ -847,8 +859,8 @@ export const failedLine = (reason: string) => ({
 })
 
 /** What newly waits on you since the last read; the first read only sets what is already known. */
-export function arrivals(known: ReadonlyMap<number, string> | null, waiting: readonly BotItem[]): BotItem[] {
-  return known === null ? [] : waiting.filter((item) => !known.has(item.number))
+export function arrivals(known: ReadonlyMap<string, string> | null, waiting: readonly BotItem[]): BotItem[] {
+  return known === null ? [] : waiting.filter((item) => !known.has(itemKey(item)))
 }
 
 /**
@@ -856,12 +868,12 @@ export function arrivals(known: ReadonlyMap<number, string> | null, waiting: rea
  * items do not all read as new once it answers again.
  */
 export function nextKnown(
-  known: ReadonlyMap<number, string> | null,
+  known: ReadonlyMap<string, string> | null,
   waiting: readonly BotItem[],
   unread: readonly string[]
-): Map<number, string> {
-  const next = new Map(waiting.map((item) => [item.number, item.bot] as const))
-  for (const [number, bot] of known ?? []) if (unread.includes(bot)) next.set(number, bot)
+): Map<string, string> {
+  const next = new Map(waiting.map((item) => [itemKey(item), item.bot] as const))
+  for (const [key, bot] of known ?? []) if (unread.includes(bot)) next.set(key, bot)
   return next
 }
 
@@ -882,11 +894,18 @@ const boardFingerprint = (board: Board) =>
     board.snoozedHere,
     board.groups,
     board.allBots ?? [],
-    board.servers ?? {}
+    board.servers ?? {},
+    board.error ?? null
   ])
 
 const doneFingerprint = (payload: DonePayload) =>
-  JSON.stringify([payload.doneItems, payload.doneWindowDays, Boolean(payload.truncated), Boolean(payload.loading)])
+  JSON.stringify([
+    payload.doneItems,
+    payload.doneWindowDays,
+    Boolean(payload.truncated),
+    payload.failures ?? [],
+    Boolean(payload.loading)
+  ])
 
 const healthFingerprint = (payload: HealthPayload) =>
   JSON.stringify([
@@ -1121,7 +1140,7 @@ export function createBoardController(deps: BoardControllerDeps) {
   let shownHealthPrint = ''
   let shownProposalsPrint = ''
   let panelWaitingForFresh = false
-  let known: Map<number, string> | null = null
+  let known: Map<string, string> | null = null
 
   let phaseAInFlight: Promise<Board> | null = null
   let doneInFlight: Promise<DonePayload> | null = null
@@ -1266,11 +1285,10 @@ export function createBoardController(deps: BoardControllerDeps) {
     const reason = error instanceof Error ? error.message : String(error)
     onLog(`read failed: ${reason}`)
     void Promise.resolve(onStatusBar(failedLine(reason))).catch(() => undefined)
-    if (panelWaitingForFresh) {
-      panelWaitingForFresh = false
-      const fallback = latest ?? cachedSnapshot
-      if (fallback) postBoard({ ...fallback, fromCache: true, refreshing: false }, true)
-    }
+    // a board left on screen must not pass for current; the next read that works posts one without the error
+    const fallback = latest ?? cachedSnapshot
+    if (fallback) postBoard({ ...fallback, fromCache: true, refreshing: false, error: reason }, panelWaitingForFresh)
+    panelWaitingForFresh = false
   }
 
   function refreshDone(options: { force?: boolean } = {}): Promise<DonePayload> {
@@ -1297,7 +1315,15 @@ export function createBoardController(deps: BoardControllerDeps) {
         await phaseAInFlight.catch(() => null)
       }
       const bots = latestBots.length ? latestBots : await botRefs(runner).catch(() => [] as BotRef[])
-      const payload = await loadDoneItems(runner, bots, targetDays, latestStoredGroups, latestShownGroups, nowFn())
+      const payload = await loadDoneItems(
+        runner,
+        bots,
+        targetDays,
+        latestStoredGroups,
+        latestShownGroups,
+        nowFn(),
+        latestDone?.doneItems
+      )
       if (gen === doneGen && targetDays === doneWindowDays) {
         latestDone = payload
         postDone(payload, true)
@@ -1586,7 +1612,7 @@ export function createBoardController(deps: BoardControllerDeps) {
       return latestStoredGroups
     },
 
-    getKnown(): Map<number, string> | null {
+    getKnown(): Map<string, string> | null {
       return known
     },
 
@@ -1879,8 +1905,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (until === null || until <= now) {
       delete kept[key]
       delete kept[String(number)]
-      const latestRead = controller.getLatestRead()
-      controller.getKnown()?.set(number, bot ?? latestRead?.items.find((item) => item.number === number)?.bot ?? '')
+      // brought back by hand: no news to notify
+      for (const item of controller.getLatestRead()?.items ?? [])
+        if (bot ? itemKey(item) === key : item.number === number) controller.getKnown()?.set(itemKey(item), item.bot)
     } else kept[key] = until
     await orca.storage.set(SNOOZES_KEY, kept)
     return controller.republishCurrent()
