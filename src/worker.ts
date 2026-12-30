@@ -17,7 +17,7 @@ import {
   toDoneBotItem,
   type RawItem
 } from './items.ts'
-import { toItemDetail } from './detail.ts'
+import { toItemDetail, type RawShow } from './detail.ts'
 import { emptyHealth, parseWorktreeHealth, type RawWorktreePs } from './health.ts'
 import { resolveLanguage, setLanguage, t } from './i18n.ts'
 import {
@@ -195,27 +195,27 @@ async function openItems(
 
 /**
  * Fetches at most ONE bounded page (`--status done --limit 30`) of recently completed items for a
- * bot, keeping only items closed/updated inside the configured Done window. Never throws so a Done
- * fetch glitch never breaks open items.
+ * bot, keeping only items closed/updated inside the configured Done window. `cut` when the page ends
+ * before the window does: the CLI lists the latest activity first, and nothing closes after it.
  */
-export async function recentDoneItems(
+async function recentDoneItems(
   runner: Runner,
   bot: string,
   cutoffMs: number,
-  environment: Environment = null,
-  now = Date.now()
-): Promise<BotItem[]> {
-  try {
-    const args = ['bot', 'item', 'list', '--bot', bot, '--status', 'done', '--limit', String(DONE_LIMIT)]
-    const result = await cli<{ items?: unknown[] }>(runner, onServer(args, environment), DONE_TIMEOUT_MS)
-    const done: BotItem[] = []
-    for (const raw of result.items ?? []) {
-      const item = toDoneBotItem(bot, raw as RawItem, cutoffMs, now)
-      if (item) done.push(item)
-    }
-    return done
-  } catch {
-    return []
+  environment: Environment,
+  now: number
+): Promise<{ items: BotItem[]; cut: boolean }> {
+  const args = ['bot', 'item', 'list', '--bot', bot, '--status', 'done', '--limit', String(DONE_LIMIT)]
+  const result = await cli<{ items?: RawItem[]; nextCursor?: unknown }>(
+    runner,
+    onServer(args, environment),
+    DONE_TIMEOUT_MS
+  )
+  const rows = result.items ?? []
+  const last = rows.at(-1)?.lastActivityAt
+  return {
+    items: rows.flatMap((raw) => toDoneBotItem(bot, raw, cutoffMs, now) ?? []),
+    cut: typeof result.nextCursor === 'string' && typeof last === 'number' && last >= cutoffMs
   }
 }
 
@@ -282,12 +282,13 @@ export type OpenBoardResult = {
 /**
  * Phase A critical path: fetches ONLY open items (high parallelism across bots), bot groups, and
  * size-bounded avatars in parallel — never waiting for Done history or Worktree health.
+ * A bot that cannot be read keeps what `previous` listed for it.
  */
 export async function loadOpenBoard(
   runner: Runner = orcaCli,
   avatars: (names: string[]) => Promise<Board['avatars']> = botAvatars,
   groups: () => Promise<StoredGroup[]> = storedGroups,
-  options: { doneWindowDays?: number; now?: number } = {}
+  options: { doneWindowDays?: number; now?: number; previous?: readonly BotItem[] } = {}
 ): Promise<OpenBoardResult> {
   const now = options.now ?? Date.now()
   const doneWindowDays = normalizeDoneWindowDays(options.doneWindowDays, 0)
@@ -299,16 +300,15 @@ export async function loadOpenBoard(
 
   const [perBot, stored, resolvedAvatars] = await Promise.all([
     runPool(bots, OPEN_PARALLEL, async ({ name: bot, environment }) => {
+      const source = names.filter((n) => n === bot).length > 1 ? (environment ?? 'local') : undefined
       try {
         const found = await openItems(runner, bot, environment, now)
-        if (names.filter((n) => n === bot).length > 1) {
-          for (const item of found.items) item.source = environment ?? 'local'
-        }
+        if (source) for (const item of found.items) item.source = source
         const failure = found.cut ? { bot, reason: t().cutAt(PAGE * MAX_PAGES) } : null
         return { items: found.items, failure }
       } catch (error) {
         return {
-          items: [] as BotItem[],
+          items: (options.previous ?? []).filter((item) => item.bot === bot && item.source === source),
           failure: { bot, reason: error instanceof Error ? error.message : String(error) }
         }
       }
@@ -348,7 +348,7 @@ export async function loadOpenBoard(
 /**
  * Phase B Done enrichment: fetches at most one bounded page (`--status done --limit 30`) per bot
  * across discovered bots, filters to `doneWindowDays`, sorts newest closed first, and enforces
- * the strict RPC byte budget.
+ * the strict RPC byte budget. A bot that cannot be read keeps what `previous` listed for it.
  */
 export async function loadDoneItems(
   runner: Runner = orcaCli,
@@ -356,17 +356,27 @@ export async function loadDoneItems(
   doneWindowDays = DEFAULT_DONE_WINDOW_DAYS,
   stored: readonly StoredGroup[] = [],
   shown: readonly BotGroup[] = [],
-  now = Date.now()
+  now = Date.now(),
+  previous: readonly BotItem[] = []
 ): Promise<DonePayload> {
   const days = normalizeDoneWindowDays(doneWindowDays, 0)
   if (days <= 0 || !bots.length) {
     return { doneItems: [], doneWindowDays: days, loadedAt: now, loading: false }
   }
   const cutoffMs = now - days * DAY_MS
+  const failures: Board['failures'] = []
+  const truncated: string[] = []
   const perBot = await runPool(bots, DONE_PARALLEL, async ({ name: bot, environment }) => {
-    const items = await recentDoneItems(runner, bot, cutoffMs, environment, now)
-    if (bots.filter((b) => b.name === bot).length > 1) for (const item of items) item.source = environment ?? 'local'
-    return items
+    const source = bots.filter((b) => b.name === bot).length > 1 ? (environment ?? 'local') : undefined
+    try {
+      const { items, cut } = await recentDoneItems(runner, bot, cutoffMs, environment, now)
+      if (source) for (const item of items) item.source = source
+      if (cut) truncated.push(bot)
+      return items
+    } catch (error) {
+      failures.push({ bot, reason: error instanceof Error ? error.message : String(error) })
+      return previous.filter((item) => item.bot === bot && item.source === source && (item.closedAt ?? 0) >= cutoffMs)
+    }
   })
   const merged = perBot.flat()
   merged.sort(compareDoneItems)
@@ -376,7 +386,9 @@ export async function loadDoneItems(
       doneItems: doneWithGroups,
       doneWindowDays: days,
       loadedAt: now,
-      loading: false
+      loading: false,
+      ...(truncated.length ? { truncated } : {}),
+      ...(failures.length ? { failures } : {})
     },
     MAX_RPC_BYTES
   )
@@ -506,9 +518,17 @@ export async function showItemRaw<T extends { events?: unknown[] }>(
   return { ...first, events }
 }
 
-export async function showItem(runner: Runner, number: number, environment: Environment = null): Promise<ItemDetail> {
-  const detail = toItemDetail(await showItemRaw(runner, number, environment, SHOW_TIMEOUT_MS))
-  return enforceDetailBudget(detail, MAX_RPC_BYTES)
+/** An item is asked for by number, and each host numbers its own: another bot's item is never shown as this one. */
+export async function showItem(
+  runner: Runner,
+  number: number,
+  environment: Environment = null,
+  expectedBot?: string
+): Promise<ItemDetail> {
+  const raw = await showItemRaw<RawShow>(runner, number, environment, SHOW_TIMEOUT_MS)
+  const owner = raw.item?.owner?.name
+  if (expectedBot && typeof owner === 'string' && owner !== expectedBot) throw new Error(t().otherOwner(number, owner))
+  return enforceDetailBudget(toItemDetail(raw), MAX_RPC_BYTES)
 }
 
 /** One question of the item and the reply the person chose or wrote for it. */
@@ -839,8 +859,8 @@ export const failedLine = (reason: string) => ({
 })
 
 /** What newly waits on you since the last read; the first read only sets what is already known. */
-export function arrivals(known: ReadonlyMap<number, string> | null, waiting: readonly BotItem[]): BotItem[] {
-  return known === null ? [] : waiting.filter((item) => !known.has(item.number))
+export function arrivals(known: ReadonlyMap<string, string> | null, waiting: readonly BotItem[]): BotItem[] {
+  return known === null ? [] : waiting.filter((item) => !known.has(itemKey(item)))
 }
 
 /**
@@ -848,12 +868,12 @@ export function arrivals(known: ReadonlyMap<number, string> | null, waiting: rea
  * items do not all read as new once it answers again.
  */
 export function nextKnown(
-  known: ReadonlyMap<number, string> | null,
+  known: ReadonlyMap<string, string> | null,
   waiting: readonly BotItem[],
   unread: readonly string[]
-): Map<number, string> {
-  const next = new Map(waiting.map((item) => [item.number, item.bot] as const))
-  for (const [number, bot] of known ?? []) if (unread.includes(bot)) next.set(number, bot)
+): Map<string, string> {
+  const next = new Map(waiting.map((item) => [itemKey(item), item.bot] as const))
+  for (const [key, bot] of known ?? []) if (unread.includes(bot)) next.set(key, bot)
   return next
 }
 
@@ -874,11 +894,18 @@ const boardFingerprint = (board: Board) =>
     board.snoozedHere,
     board.groups,
     board.allBots ?? [],
-    board.servers ?? {}
+    board.servers ?? {},
+    board.error ?? null
   ])
 
 const doneFingerprint = (payload: DonePayload) =>
-  JSON.stringify([payload.doneItems, payload.doneWindowDays, Boolean(payload.truncated), Boolean(payload.loading)])
+  JSON.stringify([
+    payload.doneItems,
+    payload.doneWindowDays,
+    payload.truncated ?? [],
+    payload.failures ?? [],
+    Boolean(payload.loading)
+  ])
 
 const healthFingerprint = (payload: HealthPayload) =>
   JSON.stringify([
@@ -1019,6 +1046,8 @@ export const PANEL_ACTIVE_MS = 4 * 60_000
 export const SETTLE_MS = 3_000
 export const FRESH_MS = 15_000
 export const DONE_TTL_MS = 90_000
+/** How long a board that lost an item waits for Done, so that the item goes there in one step. */
+export const DONE_FIRST_MS = 2_000
 export const HEALTH_TTL_MS = 45_000
 export const PROPOSALS_TTL_MS = 30_000
 export const SNOOZES_KEY = 'pmo:snoozes'
@@ -1048,6 +1077,7 @@ export type BoardControllerDeps = {
   now?: () => number
   freshMs?: number
   doneTtlMs?: number
+  doneFirstMs?: number
   healthTtlMs?: number
   proposalsTtlMs?: number
   idlePollMs?: number
@@ -1087,6 +1117,7 @@ export function createBoardController(deps: BoardControllerDeps) {
   const nowFn = deps.now ?? Date.now
   const freshMs = deps.freshMs ?? FRESH_MS
   const doneTtlMs = deps.doneTtlMs ?? DONE_TTL_MS
+  const doneFirstMs = deps.doneFirstMs ?? DONE_FIRST_MS
   const healthTtlMs = deps.healthTtlMs ?? HEALTH_TTL_MS
   const proposalsTtlMs = deps.proposalsTtlMs ?? PROPOSALS_TTL_MS
   const idlePollMs = deps.idlePollMs ?? IDLE_POLL_MS
@@ -1113,7 +1144,7 @@ export function createBoardController(deps: BoardControllerDeps) {
   let shownHealthPrint = ''
   let shownProposalsPrint = ''
   let panelWaitingForFresh = false
-  let known: Map<number, string> | null = null
+  let known: Map<string, string> | null = null
 
   let phaseAInFlight: Promise<Board> | null = null
   let doneInFlight: Promise<DonePayload> | null = null
@@ -1258,11 +1289,10 @@ export function createBoardController(deps: BoardControllerDeps) {
     const reason = error instanceof Error ? error.message : String(error)
     onLog(`read failed: ${reason}`)
     void Promise.resolve(onStatusBar(failedLine(reason))).catch(() => undefined)
-    if (panelWaitingForFresh) {
-      panelWaitingForFresh = false
-      const fallback = latest ?? cachedSnapshot
-      if (fallback) postBoard({ ...fallback, fromCache: true, refreshing: false }, true)
-    }
+    // a board left on screen must not pass for current; the next read that works posts one without the error
+    const fallback = latest ?? cachedSnapshot
+    if (fallback) postBoard({ ...fallback, fromCache: true, refreshing: false, error: reason }, panelWaitingForFresh)
+    panelWaitingForFresh = false
   }
 
   function refreshDone(options: { force?: boolean } = {}): Promise<DonePayload> {
@@ -1289,7 +1319,15 @@ export function createBoardController(deps: BoardControllerDeps) {
         await phaseAInFlight.catch(() => null)
       }
       const bots = latestBots.length ? latestBots : await botRefs(runner).catch(() => [] as BotRef[])
-      const payload = await loadDoneItems(runner, bots, targetDays, latestStoredGroups, latestShownGroups, nowFn())
+      const payload = await loadDoneItems(
+        runner,
+        bots,
+        targetDays,
+        latestStoredGroups,
+        latestShownGroups,
+        nowFn(),
+        latestDone?.doneItems
+      )
       if (gen === doneGen && targetDays === doneWindowDays) {
         latestDone = payload
         postDone(payload, true)
@@ -1497,6 +1535,17 @@ export function createBoardController(deps: BoardControllerDeps) {
     void refreshProposals(options)
   }
 
+  /** An item gone from the open list most likely closed: Done is read again now, not once its TTL is over. */
+  async function readDoneFirst(next: Board): Promise<void> {
+    const open = new Set(next.items.map(itemKey))
+    const lost = latestRead?.items.some((item) => !open.has(itemKey(item)))
+    if (!lost || !hasActivePanel() || !latestBots.length || doneWindowDays <= 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tooLong = new Promise((resolve) => (timer = setTimeout(resolve, doneFirstMs)))
+    await Promise.race([refreshDone({ force: true }), tooLong])
+    clearTimeout(timer)
+  }
+
   function refreshPhaseA(options: { triggerPhaseB?: boolean; forcePhaseB?: boolean } = {}): Promise<Board> {
     const shouldEnrich = Boolean(options.triggerPhaseB)
     const forcePhaseB = Boolean(options.forcePhaseB)
@@ -1510,12 +1559,13 @@ export function createBoardController(deps: BoardControllerDeps) {
             (found) => (latestStoredGroups = found),
             () => latestStoredGroups
           ),
-        { doneWindowDays, now: nowFn() }
+        { doneWindowDays, now: nowFn(), previous: (latestRead ?? cachedSnapshot)?.items ?? [] }
       )
         .then(async (result) => {
           latestBots = result.bots
           latestStoredGroups = result.storedGroups
           latestShownGroups = result.shownGroups
+          await readDoneFirst(result.board)
           const published = await publishOpen(result.board)
           return published
         })
@@ -1578,7 +1628,7 @@ export function createBoardController(deps: BoardControllerDeps) {
       return latestStoredGroups
     },
 
-    getKnown(): Map<number, string> | null {
+    getKnown(): Map<string, string> | null {
       return known
     },
 
@@ -1771,7 +1821,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       return controller.refreshBackground('startup')
     })
 
-  orca.settings.onDidChange(() => {
+  orca.settings.onDidChange(({ key }) => {
+    // the board alone reads this one, and nothing it shows has changed
+    if (key === 'motion') return
     void applySettings().then(() => controller.refreshBackground('settings'))
   })
 
@@ -1823,19 +1875,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('proposal.restore', ({ id }) => controller.restoreProposal(id))
   orca.panels.handle('board.openWide', () => openWideBoard(orcaCli, orca, panelOpener.resolveKey))
 
-  orca.panels.handle('item.answer', async ({ number, answers, bot, source, questionId }) => {
+  orca.panels.handle('item.answer', async (request) => {
+    const { number, answers, bot, source, questionId } = request
     const sent = await controller.readAnswered()
     const compositeKey = bot ? itemKey({ bot, number, source }) : String(number)
     const already = sent[compositeKey]?.question ?? sent[String(number)]?.question ?? null
     let env: Environment = null
     try {
-      env = await controller.where({ bot, number, source })
+      env = await controller.where(request)
       const result = await answerItem(orcaCli, number, answers, already, env, bot, questionId)
       if (!result.sent) {
-        orca.log(
-          `item.answer refused (#${number}, bot=${bot ?? '?'}, env=${env ?? 'local'}): ${result.reason ?? 'unknown'}`
-        )
-        return { sent: false, reason: result.reason }
+        const reason = result.reason ?? t().panel.notSent
+        orca.log(`item.answer refused (#${number}, bot=${bot ?? '?'}, env=${env ?? 'local'}): ${reason}`)
+        return { sent: false, reason }
       }
       if (result.question) {
         const latestRead = controller.getLatestRead()
@@ -1871,24 +1923,25 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (until === null || until <= now) {
       delete kept[key]
       delete kept[String(number)]
-      const latestRead = controller.getLatestRead()
-      controller.getKnown()?.set(number, bot ?? latestRead?.items.find((item) => item.number === number)?.bot ?? '')
+      // brought back by hand: no news to notify
+      for (const item of controller.getLatestRead()?.items ?? [])
+        if (bot ? itemKey(item) === key : item.number === number) controller.getKnown()?.set(itemKey(item), item.bot)
     } else kept[key] = until
     await orca.storage.set(SNOOZES_KEY, kept)
     return controller.republishCurrent()
   })
 
-  orca.panels.handle('item.show', async ({ number, bot, source }) =>
-    showItem(orcaCli, number, await controller.where({ bot, number, source }))
+  orca.panels.handle('item.show', async (request) =>
+    showItem(orcaCli, request.number, await controller.where(request), request.bot)
   )
 
-  orca.panels.handle('chat.open', async ({ chatId, bot, source }) =>
+  orca.panels.handle('chat.open', async (request) =>
     openChat(
       orcaCli,
       (workspaceId) => orca.host.call('workspace.open', { workspaceId }),
-      chatId,
+      request.chatId,
       controller.getStoredGroups(),
-      await controller.where({ bot, chatId, source }),
+      await controller.where(request),
       async () => (await orca.host.call('workspace.list', undefined)).workspaces
     )
   )
@@ -1920,7 +1973,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('item.focus', (request) => {
-    orca.panels.post('item.focus', { number: request.number, open: request.open ?? [], unfold: request.unfold })
+    orca.panels.post('item.focus', { ...request, open: request.open ?? [] })
     return { posted: true }
   })
 }

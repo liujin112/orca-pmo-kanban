@@ -190,7 +190,9 @@ test('large realistic datasets stay strictly below 1 MiB (<= 512 KiB RPC / <= 24
   const doneInput: DonePayload = { doneItems: manyDone, doneWindowDays: 7, loadedAt: NOW }
   const rpcDone = enforceDoneBudget(doneInput, MAX_RPC_BYTES)
   assert.ok(rpcDone.doneItems.length <= MAX_DONE_ITEMS)
-  assert.equal(rpcDone.truncated, true)
+  // whoever lost a row to the cap is named: that bot's count is a floor
+  assert.deepEqual(rpcDone.truncated, [...new Set(manyDone.slice(rpcDone.doneItems.length).map((entry) => entry.bot))])
+  assert.ok(rpcDone.truncated!.length > 0)
   assert.ok(Buffer.byteLength(JSON.stringify(rpcDone), 'utf8') <= MAX_RPC_BYTES)
 
   const postDone = enforceDoneBudget(doneInput, MAX_POST_BYTES)

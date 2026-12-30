@@ -484,7 +484,7 @@ async function resumeCase({
   agentRows = [home, sub]
 }: {
   workers?: unknown[]
-  items?: Array<typeof dispatch & { id?: string }>
+  items?: Array<typeof dispatch & { id?: string | undefined }>
   terminalOrigin?: string
   prior?: string[]
   sid?: string

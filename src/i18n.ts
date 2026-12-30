@@ -173,6 +173,7 @@ const en = {
   answerSubject: (number: number) => `Your answer to item ${number}`,
   pickAnAnswer: 'Pick or write an answer',
   noLongerNeedsYou: 'This item no longer needs your answer',
+  otherOwner: (number: number, bot: string) => `Item ${number} belongs to ${bot} here. Refresh, then open it again`,
   alreadyAnswered: (bot: string) => `You already answered; ${bot} has not read it yet`,
   chatGone: 'This chat is no longer open in Orca',
   readingYourAnswer: (bot: string, time: string) => `${bot} to read your answer, sent at ${time}`,
@@ -276,6 +277,12 @@ const en = {
     chatNotOpened: 'The chat could not be opened',
     refresh: 'Refresh',
     refreshing: 'Refreshing…',
+    motion: {
+      label: 'Card motion',
+      on: 'Card motion is on: items glide to their new place. Click to turn it off.',
+      off: 'Card motion is off. Click to turn it on.',
+      system: 'Card motion is off because your system asks for reduced motion.'
+    },
     loadingDone: 'Loading recent done…',
     doneLoadingPill: (days: number) => `Done (${days}d) …`,
     readFailed: 'The items could not be read.',
@@ -317,7 +324,6 @@ const en = {
       hideHiddenPmo: 'Hide'
     },
     columnEmpty: 'No items',
-    completedAt: (when: string) => `Done ${when}`,
     answerFailedHint: 'Could not deliver answer via Orca CLI. Retry or answer in chat:',
     health: {
       stripLabel: 'Workspace health',
@@ -326,7 +332,7 @@ const en = {
       idle: (count: number) => `${count} idle worktrees`,
       needsYou: (count: number) => `${count} needs you`,
       compactSummary: (active: number, idle: number) => `${active} active · ${idle} idle WT`,
-      doneCompact: (count: number, days: number) => `${days}d: ${count}`,
+      doneCompact: (count: number | string, days: number) => `${days}d: ${count}`,
       doneCompactLoading: (days: number) => `${days}d …`,
       activeWorkersTitle: 'Active workers',
       idleWorktreesTitle: 'Idle worktrees (24h)',
@@ -368,15 +374,7 @@ const en = {
       save: 'Save',
       close: 'Close',
       invalidSetting: (reason: string) => `Invalid swimlanesJson setting: ${reason}`,
-      colorLabel: 'Lane color',
-      laneItems: (count: number) => plural(count, '1 item', `${count} items`),
-      needsBadge: (count: number) => `${count} needs you`,
-      activeBadge: (count: number) => `${count} active`,
-      waitingBadge: (count: number) => `${count} waiting`,
-      doneBadge: (count: number) => `${count} done`,
-      compactNeeds: (count: number) => `${count} needs`,
-      compactActive: (count: number) => `${count} active`,
-      compactDone: (count: number) => `${count} 7d`
+      colorLabel: 'Lane color'
     },
     pmo: {
       defaultTitle: 'PMO Briefing',
@@ -563,6 +561,7 @@ const zh: Strings = {
   answerSubject: (number) => `事项 ${number} 的回复`,
   pickAnAnswer: '请选择或输入回复内容',
   noLongerNeedsYou: '该事项已不再等待你的回复',
+  otherOwner: (number, bot) => `这里的事项 ${number} 属于 ${bot}，请刷新后重新打开`,
   alreadyAnswered: (bot) => `你已经回复过了，${bot} 尚未读取`,
   chatGone: '该会话在 Orca 中已关闭',
   readingYourAnswer: (bot, time) => `等待 ${bot} 读取你于 ${time} 发送的回复`,
@@ -659,6 +658,12 @@ const zh: Strings = {
     chatNotOpened: '未能打开该对话',
     refresh: '刷新',
     refreshing: '正在刷新…',
+    motion: {
+      label: '卡片动效',
+      on: '动效已开启：事项换位置时会滑过去。点击关闭',
+      off: '动效已关闭。点击开启',
+      system: '系统设置了「减少动态效果」，动效不会播放'
+    },
     loadingDone: '正在加载近期已完成…',
     doneLoadingPill: (days) => `已完成 (${days}天) …`,
     readFailed: '读取事项失败。',
@@ -700,7 +705,6 @@ const zh: Strings = {
       hideHiddenPmo: '隐藏'
     },
     columnEmpty: '暂无事项',
-    completedAt: (when) => `完成于 ${when}`,
     answerFailedHint: '未能通过 Orca CLI 发送回复，请重试或前往对话回复：',
     health: {
       stripLabel: '工作区健康状态',
@@ -750,15 +754,7 @@ const zh: Strings = {
       save: '保存',
       close: '关闭',
       invalidSetting: (reason) => `swimlanesJson 设置无效：${reason}`,
-      colorLabel: '泳道颜色',
-      laneItems: (count) => `${count} 项`,
-      needsBadge: (count) => `${count} 待处理`,
-      activeBadge: (count) => `${count} 进行中`,
-      waitingBadge: (count) => `${count} 等待中`,
-      doneBadge: (count) => `${count} 已完成`,
-      compactNeeds: (count) => `${count}待`,
-      compactActive: (count) => `${count}进`,
-      compactDone: (count) => `${count}完`
+      colorLabel: '泳道颜色'
     },
     pmo: {
       defaultTitle: 'PMO 简报',
@@ -895,6 +891,7 @@ const fr: Strings = {
   answerSubject: (number) => `Ta réponse à la carte ${number}`,
   pickAnAnswer: 'Choisis ou écris une réponse',
   noLongerNeedsYou: "La carte n'attend plus ta réponse",
+  otherOwner: (number, bot) => `La carte ${number} appartient ici à ${bot}. Rafraîchis, puis rouvre-la`,
   alreadyAnswered: (bot) => `Tu as déjà répondu ; ${bot} ne l'a pas encore lu`,
   chatGone: "Ce chat n'est plus ouvert dans Orca",
   readingYourAnswer: (bot, time) => `que ${bot} lise ta réponse, envoyée à ${time}`,
@@ -992,6 +989,12 @@ const fr: Strings = {
     chatNotOpened: "Le chat n'a pas pu être ouvert",
     refresh: 'Rafraîchir',
     refreshing: 'Actualisation…',
+    motion: {
+      label: 'Animation des cartes',
+      on: "Animation activée : les cartes glissent vers leur nouvelle place. Clique pour l'arrêter.",
+      off: "Animation désactivée. Clique pour l'activer.",
+      system: 'Animation désactivée : ton système demande de réduire les animations.'
+    },
     loadingDone: 'Chargement des terminées…',
     doneLoadingPill: (days) => `Terminées (${days} j) …`,
     readFailed: "Les cartes n'ont pas pu être lues.",
@@ -1026,7 +1029,6 @@ const fr: Strings = {
       swimlanes: 'Matrice'
     },
     columnEmpty: 'Aucune carte',
-    completedAt: (when) => `Terminée ${when}`,
     health: {
       ...en.panel.health,
       loading: 'Vérification…'
@@ -1107,6 +1109,7 @@ const ko: Strings = {
   answerSubject: (number) => `항목 ${number}에 대한 답변`,
   pickAnAnswer: '답변을 선택하거나 입력하세요.',
   noLongerNeedsYou: '이 항목에는 더 이상 답변이 필요하지 않습니다.',
+  otherOwner: (number, bot) => `여기서 ${number}번 항목은 ${bot}의 것입니다. 새로 고친 뒤 다시 여세요.`,
   alreadyAnswered: (bot) => `이미 답변을 보냈습니다. 아직 ${bot}에서 읽지 않았습니다.`,
   chatGone: 'Orca에서 채팅이 더 이상 열려 있지 않습니다.',
   readingYourAnswer: (bot, time) => `${bot}의 내 답변 확인 (${time} 전송)`,
@@ -1205,6 +1208,12 @@ const ko: Strings = {
     chatNotOpened: '채팅을 열지 못했습니다.',
     refresh: '새로 고침',
     refreshing: '새로 고치는 중…',
+    motion: {
+      label: '카드 움직임',
+      on: '카드 움직임이 켜져 있습니다. 항목이 새 자리로 미끄러져 이동합니다. 클릭하면 끕니다.',
+      off: '카드 움직임이 꺼져 있습니다. 클릭하면 켭니다.',
+      system: '시스템에서 동작 줄이기를 사용 중이라 카드가 움직이지 않습니다.'
+    },
     loadingDone: '최근 완료 불러오는 중…',
     doneLoadingPill: (days) => `완료 (${days}일) …`,
     readFailed: '항목을 읽지 못했습니다.',
@@ -1239,7 +1248,6 @@ const ko: Strings = {
       swimlanes: '매트릭스'
     },
     columnEmpty: '항목 없음',
-    completedAt: (when) => `${when} 완료`,
     health: {
       ...en.panel.health,
       loading: '확인 중…'

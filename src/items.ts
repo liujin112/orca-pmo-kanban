@@ -3,9 +3,16 @@ import type { BotItem, Deadline, ItemStatus, LinkedPr, OpenItemStatus } from './
 import { language, t, type RelativeDay } from './i18n.ts'
 
 /** Retain legacy storage keys until a bot name needs disambiguation across hosts. */
-export function itemKey(item: Pick<BotItem, 'bot' | 'number' | 'source'>): string {
+export function itemKey(item: { bot: string; number: number; source?: string | undefined }): string {
   return item.source ? JSON.stringify([item.source, item.bot, item.number]) : `${item.bot}:${item.number}`
 }
+
+/**
+ * Whose item a panel request is about, and on which host when two bots share a name. An unknown host
+ * is left out, never sent as `undefined`: Orca takes JSON only and refuses the request before the
+ * worker sees it ("input: Invalid input").
+ */
+export const targetOf = ({ bot, source }: Pick<BotItem, 'bot' | 'source'>) => ({ bot, ...(source ? { source } : {}) })
 
 /** The open statuses, in the order the panel shows their groups. */
 export const STATUSES: readonly OpenItemStatus[] = ['needs_you', 'in_progress', 'waiting', 'planned']

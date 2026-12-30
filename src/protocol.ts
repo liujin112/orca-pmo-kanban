@@ -134,7 +134,10 @@ export type DonePayload = {
   doneWindowDays: number
   loadedAt: number
   loading?: boolean
-  truncated?: boolean
+  /** Bots that completed more inside the window than is listed: their count is a floor. */
+  truncated?: string[]
+  /** Bots whose history could not be read this time, with why; what the last read found stays listed. */
+  failures?: Board['failures']
 }
 
 /** Lightweight response payload for Workspace & Worker health fetched separately from `board.load`. */
@@ -222,6 +225,8 @@ export type Board = {
   doneWindowDays?: number
   /** Bots whose items could not be read, with why. */
   failures: { bot: string; reason: string }[]
+  /** Why the last read failed altogether: what is shown is older than it looks. */
+  error?: string
   loadedAt: number
   /** Every discovered bot name, including bots with zero open items. */
   allBots?: string[]

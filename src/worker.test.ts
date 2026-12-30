@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { loadBoard, openChat } from './worker'
+import type { Board } from './protocol'
 import { DAY, NOW, inLanguage, item } from './test-fixtures'
 
 const envelope = (result: unknown) => JSON.stringify({ ok: true, result })
@@ -137,7 +138,10 @@ test('the first read notifies nothing; later, one arrival names its bot and seve
   const a = item({ number: 1, bot: 'Cofounder', title: 'Choisir' })
   const b = item({ number: 2, bot: 'Release Manager' })
   assert.deepEqual(arrivals(null, [a]), [])
-  assert.deepEqual(arrivals(new Map([[1, 'Cofounder']]), [a, b]), [b])
+  assert.deepEqual(arrivals(new Map([['Cofounder:1', 'Cofounder']]), [a, b]), [b])
+  // each host numbers its own items: the same number on another one is news
+  const twin = item({ number: 1, bot: 'Cofounder', source: 'build-mac' })
+  assert.deepEqual(arrivals(new Map([['Cofounder:1', 'Cofounder']]), [a, twin]), [twin])
   assert.deepEqual(notificationOf([a]), { title: 'Cofounder a besoin de toi', body: '1 Choisir' })
   assert.deepEqual(notificationOf([a, b]), {
     title: "2 nouvelles cartes t'attendent",
@@ -158,13 +162,13 @@ test('an unreadable bot keeps its items known, so its answer is no flood, and th
   const b = item({ number: 2, bot: 'Broken' })
   const known = nextKnown(
     new Map([
-      [1, 'Cofounder'],
-      [2, 'Broken']
+      ['Cofounder:1', 'Cofounder'],
+      ['Broken:2', 'Broken']
     ]),
     [a],
     ['Broken']
   )
-  assert.deepEqual([...known.keys()], [1, 2])
+  assert.deepEqual([...known.keys()], ['Cofounder:1', 'Broken:2'])
   assert.deepEqual(arrivals(known, [a, b]), [])
   assert.deepEqual(attentionLine([a], ['Broken']), {
     text: 'PMO 1+',
@@ -455,8 +459,10 @@ test("an item of a paired server's bot is shown and answered on that server", as
       })
     return envelope({ sent: true })
   }
-  await showItem(runner, 76, 'build-mac')
+  await showItem(runner, 76, 'build-mac', 'Reviewer')
   assert.deepEqual(calls[0], ['bot', 'item', 'show', '76', '--environment', 'build-mac', '--json'])
+  // every host numbers its own items: a card never shows another bot's item under the same number
+  await assert.rejects(showItem(runner, 76, null, 'Cofounder'), /76 appartient ici à Reviewer/)
   calls.length = 0
   assert.deepEqual(await answerItem(runner, 76, [{ question: 'Q', reply: 'Oui' }], null, 'build-mac'), {
     sent: true,
@@ -615,6 +621,92 @@ test('done window fetches at most one bounded page per bot and filters to recent
   )
   assert.equal(calls.filter((args) => args.includes('--status')).length, 0)
   assert.deepEqual(noDone.doneItems, [])
+})
+
+test('a done history that cannot be read keeps what was listed, and a page cut inside the window says so', async () => {
+  const { loadDoneItems, DONE_LIMIT } = await import('./worker')
+  const bots = ['steady', 'flaky'].map((name) => ({ id: name, name, environment: null }))
+  const row = (number: number, daysAgo: number) => ({
+    number,
+    status: 'done',
+    title: `Shipped ${number}`,
+    createdAt: NOW - 20 * DAY,
+    closedAt: NOW - daysAgo * DAY,
+    lastActivityAt: NOW - daysAgo * DAY
+  })
+  let down = false
+  let steady = { items: [row(1, 1)], nextCursor: null as string | null }
+  const read = async (previous?: Awaited<ReturnType<typeof loadDoneItems>>) =>
+    loadDoneItems(
+      async (args) => {
+        if (!args.includes('flaky')) return envelope(steady)
+        if (down) throw new Error('timed out')
+        return envelope({ items: [row(2, 2), row(3, 6)] })
+      },
+      bots,
+      7,
+      [],
+      [],
+      down ? NOW + 2 * DAY : NOW,
+      previous?.doneItems
+    )
+  const first = await read()
+  assert.deepEqual(
+    first.doneItems.map((one) => one.number),
+    [1, 2, 3]
+  )
+  assert.deepEqual([first.failures, first.truncated], [undefined, undefined])
+  down = true
+  const second = await read(first)
+  // two days later 3 has left the window; 2 is still known although its bot did not answer
+  assert.deepEqual(
+    second.doneItems.map((one) => one.number),
+    [1, 2]
+  )
+  assert.deepEqual(second.failures, [{ bot: 'flaky', reason: 'timed out' }])
+  // a full page that reaches past the window lists everything; one that ends inside it does not
+  steady = { items: Array.from({ length: DONE_LIMIT }, (_, at) => row(100 + at, at)), nextCursor: 'more' }
+  assert.equal((await read()).truncated, undefined)
+  steady = { items: Array.from({ length: DONE_LIMIT }, (_, at) => row(100 + at, at / 10)), nextCursor: 'more' }
+  assert.deepEqual((await read()).truncated, ['steady'])
+})
+
+test('a bot that cannot be read keeps its open items, and only the host that failed does', async () => {
+  const { loadOpenBoard } = await import('./worker')
+  let down = false
+  const read = async (previous: Board['items'] = []) => {
+    const { board } = await loadOpenBoard(
+      async (args) => {
+        if (args[1] === 'list')
+          return envelope({
+            bots: [{ name: 'steady' }, { name: 'twin' }, { name: 'twin', server: { on: 'build-box' } }]
+          })
+        const remote = args.includes('build-box')
+        if (down && remote) throw new Error('timed out')
+        const number = args.includes('steady') ? 1 : remote || !down ? 7 : 8
+        return envelope({ items: [{ number, status: 'waiting', title: 'Open', createdAt: NOW }] })
+      },
+      async () => ({}),
+      async () => [],
+      { now: NOW, previous }
+    )
+    return board
+  }
+  const first = await read()
+  down = true
+  const second = await read(first.items)
+  const third = await read(second.items)
+  for (const board of [second, third]) {
+    assert.deepEqual(
+      board.items.map((one) => [one.bot, one.source, one.number]),
+      [
+        ['steady', undefined, 1],
+        ['twin', 'local', 8],
+        ['twin', 'build-box', 7]
+      ]
+    )
+    assert.deepEqual(board.failures, [{ bot: 'twin', reason: 'timed out' }])
+  }
 })
 
 test('loadWorkspaceHealth queries local + uncovered paired servers and degrades gracefully on error', async () => {
@@ -776,6 +868,102 @@ test('two-phase progressive refresh delivers open items immediately even when Do
   assert.ok(boardPushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_POST_BYTES))
   assert.ok(donePushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_POST_BYTES))
   assert.ok(healthPushes.every((p) => Buffer.byteLength(JSON.stringify(p), 'utf8') <= MAX_POST_BYTES))
+})
+
+test('a board on screen is told once that Orca stopped answering, and again when it is back', async () => {
+  const { createBoardController } = await import('./worker')
+  let clock = NOW
+  let down = false
+  const pushes: { items: { number: number }[]; error?: string }[] = []
+  const controller = createBoardController({
+    runner: async (args) => {
+      if (down) throw new Error('Orca is not reachable')
+      if (args[1] === 'list') return envelope({ bots: [{ name: 'frontend-bot' }] })
+      if (args.includes('--status') || args[0] === 'worktree') return envelope({ items: [], worktrees: [] })
+      return envelope({ items: [{ number: 11, status: 'needs_you', title: 'Open', createdAt: NOW }] })
+    },
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage: memoryStorage(),
+    onBoardChanged: (board) => pushes.push(board),
+    onDoneChanged: () => undefined,
+    onHealthChanged: () => undefined,
+    now: () => clock
+  })
+  const poll = async () => {
+    clock += 45_000
+    await controller.refreshBackground('poll')
+  }
+  await controller.getBoardForPanel()
+  pushes.length = 0
+  down = true
+  await poll()
+  await poll()
+  down = false
+  await poll()
+  await poll()
+  assert.deepEqual(
+    pushes.map((push) => [push.items.length, push.error]),
+    [
+      [1, 'Orca is not reachable'],
+      [1, undefined]
+    ]
+  )
+})
+
+test('an item that finished reaches Done before it leaves the open list, and a slow Done read holds nothing up', async () => {
+  const { createBoardController } = await import('./worker')
+  let clock = NOW
+  let open = [1, 2, 3]
+  let doneRead: Promise<unknown> = Promise.resolve()
+  let doneCalls = 0
+  const pushes: string[] = []
+  const controller = createBoardController({
+    runner: async (args) => {
+      if (args[1] === 'list') return envelope({ bots: [{ name: 'frontend-bot' }] })
+      if (args[0] === 'worktree') return envelope({ worktrees: [] })
+      const status = args.includes('--status') ? 'done' : 'in_progress'
+      if (status === 'done') {
+        doneCalls++
+        await doneRead
+      }
+      const numbers = status === 'done' ? [1, 2, 3].filter((number) => !open.includes(number)) : open
+      const closed = status === 'done' ? { closedAt: clock } : {}
+      return envelope({ items: numbers.map((number) => ({ number, status, title: 'T', createdAt: NOW, ...closed })) })
+    },
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage: memoryStorage(),
+    onBoardChanged: (board) => pushes.push(`open ${board.items.map((one) => one.number)}`),
+    onDoneChanged: (done) => pushes.push(`done ${done.doneItems.map((one) => one.number)}`),
+    onHealthChanged: () => undefined,
+    now: () => clock,
+    doneFirstMs: 20,
+    panelActiveMs: 60_000,
+    idlePollMs: 0
+  })
+  const poll = async () => {
+    pushes.length = doneCalls = 0
+    clock += 15_000
+    await controller.refreshBackground('poll')
+    return [...pushes]
+  }
+  await controller.getBoardForPanel()
+  await controller.getDoneForPanel()
+  assert.deepEqual([await poll(), doneCalls], [[], 0])
+  open = [2, 3]
+  assert.deepEqual([await poll(), doneCalls], [['done 1', 'open 2,3'], 1])
+  const hangs = deferred<void>()
+  doneRead = hangs.promise
+  open = [3]
+  assert.deepEqual([await poll(), doneCalls], [['open 3'], 1])
+  hangs.resolve()
+  await controller.getDoneForPanel(true)
+  assert.equal(pushes.at(-1), 'done 2,1')
+  // nobody looks: the status bar alone needs no Done
+  clock += 60_000
+  open = []
+  assert.deepEqual([await poll(), doneCalls], [['open '], 0])
 })
 
 test('instant cached snapshot paint returns immediately while coalescing concurrent background refreshes', async () => {

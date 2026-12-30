@@ -600,7 +600,7 @@ export function createOverview(read: Read, usage = () => readArk(), now = Date.n
           g.bot.partial = true
           // Two entities claim one dispatch. Keep the task visible but do not
           // let the first row claim a worker total merely because it came first.
-          if (existing.id !== i.id) existing.id = undefined
+          if (existing.id !== i.id) delete existing.id
           continue
         }
         const item = { ...i, dispatchId: id }

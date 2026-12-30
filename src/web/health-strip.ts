@@ -26,7 +26,8 @@ export function HealthStrip({
   health: WorkspaceHealth | undefined
   healthLoading?: boolean
   now?: number
-  doneCount: number
+  /** `30+` when more was finished than is listed. */
+  doneCount: number | string
   doneWindowDays: number
   doneLoading?: boolean
   doneLoaded?: boolean

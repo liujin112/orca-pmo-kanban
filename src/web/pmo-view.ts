@@ -83,7 +83,7 @@ function ProgressCard({ item, onOpenBotChat }: { item: PmoProgressItem; onOpenBo
         item.bot
           ? html`<button
               type="button"
-              class="pmo-tag bot clickable"
+              class="pmo-tag clickable"
               title=${strings.openBotChat(item.bot)}
               aria-label=${strings.openBotChat(item.bot)}
               onClick=${() => onOpenBotChat(item.bot!)}
@@ -115,7 +115,7 @@ function FollowUpCard({
           item.bot
             ? html`<button
                 type="button"
-                class="pmo-tag bot clickable"
+                class="pmo-tag clickable"
                 title=${strings.openBotChat(item.bot)}
                 aria-label=${strings.openBotChat(item.bot)}
                 onClick=${() => onOpenBotChat(item.bot!)}
@@ -196,7 +196,7 @@ function ProposalCard({
     <div class="pmo-card-meta">
       <button
         type="button"
-        class="pmo-tag bot clickable"
+        class="pmo-tag clickable"
         title=${strings.openBotChat(proposal.bot)}
         aria-label=${strings.openBotChat(proposal.bot)}
         onClick=${onOpenBotChat}
