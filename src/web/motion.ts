@@ -21,6 +21,8 @@ const TAP_MS = 100
 const GLANCE_MS = 250
 /** It is not meant for a card that came under the pointer less than this long ago. */
 const BLINK_MS = 100
+/** What showed is remembered this long: a busy page comes to a press late, and judges it by the moment it was made. */
+const MEMORY_MS = 1000
 /** Farther than this outside the window nobody sees the motion. */
 const MARGIN_PX = 200
 
@@ -205,7 +207,7 @@ function note(): void {
     return [key, { flies: flying.has(li), box: { left, top: top + by, right, bottom: bottom + by } }] as const
   })
   frames.push({ at, moves: going.length > 0, cards: new Map(shown) })
-  while (frames[1] && frames[1].at < at - GLANCE_MS) frames.shift()
+  while (frames[1] && frames[1].at < at - MEMORY_MS) frames.shift()
 }
 
 /** Notes every frame while something moves, and as long after that as a press may look back. */
@@ -285,8 +287,12 @@ function keepScroll({ scrolled, cards }: Look, place: Layout): void {
 const appear = (el: Element) =>
   el.animate({ opacity: [0, 1], transform: ['translateY(-8px)', 'none'] }, { id: GLIDE, duration: 300, easing: OUT })
 
+/** Left to the page by `add`: the browser would slide on while the page is busy, which then misjudges a press. */
 const slide = (el: Element, { x, y }: Point) =>
-  el.animate({ transform: [`translate(${x}px,${y}px)`, 'none'] }, { id: GLIDE, duration: SLIDE_MS, easing: OUT })
+  el.animate(
+    { transform: [`translate(${x}px,${y}px)`, 'none'] },
+    { id: GLIDE, duration: SLIDE_MS, easing: OUT, composite: 'add' }
+  )
 
 function fly(li: HTMLElement, { x, y, delay }: Move, from: HTMLElement | null): void {
   const timing = { duration: FLY_MS, delay, fill: 'backwards' as const }
