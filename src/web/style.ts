@@ -214,7 +214,9 @@ main.wide-main { padding: 12px 18px 28px; gap: 10px; max-width: 1800px; margin: 
 .kcard-top { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
 .kcard-bot { flex: 1; min-width: 0; font-size: 11px; color: var(--muted-fg); font-weight: 500; }
 .kcard-title { font-size: 12px; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
-.kcard.expanded .kcard-title { font-size: 12.5px; font-weight: 600; padding-right: 48px; }
+/* the chat and snooze buttons sit over the top line, not over the title */
+.kcard.expanded .kcard-top { padding-right: 52px; }
+.kcard.expanded .kcard-title { font-size: 12.5px; font-weight: 600; }
 .kcard-ask { margin: 0; font-size: 11px; color: var(--muted-fg); line-height: 1.4; }
 .kcard-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 2px; }
 .kcard-bar { top: 6px; right: 6px; }
@@ -514,7 +516,9 @@ li.selected { box-shadow: inset 2px 0 0 var(--fresh); }
 .icon-button.send:hover::after, .icon-button.send:focus-visible::after, li.selected .icon-button.send::after { opacity: 1; }
 .icon-button.undo { width: auto; padding: 0 6px; font-size: 10.5px; color: var(--fg); }
 .quickbar .quick-note { padding: 0 5px; }
-.announce { margin: 0; padding: 0 4px; min-height: 0; font-size: 11px; color: var(--success); }
+/* seen wherever the page is scrolled to, and moves nothing */
+.announce { position: fixed; z-index: 30; left: 50%; bottom: 14px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 24px); margin: 0; padding: 7px 12px; border: 1px solid color-mix(in srgb, var(--success) 45%, var(--border)); border-radius: 8px; background: var(--surface); box-shadow: 0 6px 20px rgba(0,0,0,.3); font-size: 12px; color: var(--success); overflow-wrap: anywhere; }
+.announce.failed { border-color: color-mix(in srgb, var(--destructive) 45%, var(--border)); color: var(--destructive); }
 .announce:empty { display: none; }
 kbd { font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 0 4px; border: 1px solid var(--border); border-radius: 3px; color: inherit; opacity: .6; }
 .quick-note { display: inline-flex; align-items: center; gap: 5px; padding: 0 4px; font-size: 11px; color: var(--muted-fg); }

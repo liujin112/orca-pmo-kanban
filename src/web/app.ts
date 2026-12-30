@@ -24,7 +24,7 @@ import type {
   WorkspaceHealth
 } from '../protocol'
 import { plainText } from '../detail'
-import { countActivePmoItems } from '../proposals'
+import { countActivePmoItems, isHiddenPmoCarrier } from '../proposals'
 import { createUndoQueue, itemKey, UNDO_MS, type DeliveryState, type QueueEntry } from './answer-queue'
 import { OverviewView } from './overview'
 import { HealthStrip } from './health-strip'
@@ -52,10 +52,10 @@ import {
   type GroupView
 } from './view'
 
-/** Kept panels rely on worker pushes; returning to a stale panel triggers one light refresh. */
+/** Panels rely on worker pushes; returning to a stale panel triggers one light refresh. */
 const STALE_RETURN_REFRESH_MS = 60_000
-/** Light in-memory clock tick for relative ages when visible (zero worker RPCs or CLI calls). */
-const RELATIVE_TICK_MS = 60_000
+/** While on screen: relative ages move on, and the worker hears that somebody is still looking. */
+const VISIBLE_TICK_MS = 60_000
 const WIDE_BREAKPOINT_PX = 680
 const SEEN_KEY = 'pmo:seen'
 const SWIMLANES_KEY = 'pmo:swimlanes'
@@ -338,7 +338,18 @@ function BotStrip({
 }
 
 type DetailState =
-  { status: 'loading' } | { status: 'ready'; detail: ItemDetail } | { status: 'failed'; reason: string }
+  | { status: 'loading' }
+  /** `questionId`: the question the item asked when this was read. */
+  | { status: 'ready'; detail: ItemDetail; questionId: string | null }
+  | { status: 'failed'; reason: string }
+
+/** A reply being written and the folds of a card outlive its remount: another column, another layout, closed and reopened. */
+const kept = new Map<string, unknown>()
+function useKept<T>(key: string, initial: () => T): [T, (next: T | ((was: T) => T)) => void] {
+  const [value, setValue] = useState<T>(() => (kept.has(key) ? (kept.get(key) as T) : initial()))
+  kept.set(key, value)
+  return [value, setValue]
+}
 
 const LONG_DESCRIPTION = 480
 const HISTORY_SHOWN = 5
@@ -513,7 +524,7 @@ function Snooze({
       class=${compact ? 'icon-button small' : 'quiet'}
       ref=${trigger}
       aria-expanded=${open}
-      aria-controls=${`snooze-${item.bot}-${item.number}`}
+      aria-controls=${open ? 'snooze-menu' : undefined}
       aria-label=${compact ? strings.snooze : undefined}
       title=${compact ? strings.snooze : undefined}
       onClick=${() => setOpen(!open)}
@@ -522,11 +533,7 @@ function Snooze({
     </button>
     ${
       open
-        ? html`<span
-            class=${`menu${compact ? ' end' : ''}`}
-            id=${`snooze-${item.bot}-${item.number}`}
-            aria-label=${strings.snoozeMenu}
-          >
+        ? html`<span class=${`menu${compact ? ' end' : ''}`} id="snooze-menu" aria-label=${strings.snoozeMenu}>
             ${snoozeChoices(now).map(
               (choice) =>
                 html`<button
@@ -560,9 +567,10 @@ const dayLabel = (at: number) => t().dayLabel(at)
 type Answer = { question: string; reply: string }
 
 function Detail({
+  id,
   item,
   room,
-  state,
+  state: read,
   openNote,
   quick,
   answers,
@@ -573,6 +581,8 @@ function Detail({
   folds = [],
   compact = false
 }: {
+  /** What this detail is about: the item, its question and the last request to show it. */
+  id: string
   item: BotItem
   room: string | null
   state: DetailState | undefined
@@ -586,23 +596,27 @@ function Detail({
   folds?: FocusRequest['open']
   compact?: boolean
 }) {
+  // replies read for an earlier question are never offered under the new one
+  const state = read?.status === 'ready' && read.questionId !== item.questionId ? undefined : read
   const strings = t().panel
-  const [explained, setExplained] = useState(false)
+  const [explained, setExplained] = useKept(`${id} explained`, () => false)
   const clampRef = useRef<HTMLDivElement | null>(null)
   const [clipped, setClipped] = useState(false)
   useEffect(() => {
     const element = clampRef.current
     if (element && !explained) setClipped(element.scrollHeight > element.clientHeight + 1)
   })
-  const [descriptionOpen, setDescriptionOpen] = useState<boolean | null>(folds.includes('detail') ? true : null)
-  const [historyOpen, setHistoryOpen] = useState(folds.includes('history'))
-  const [historyAll, setHistoryAll] = useState(false)
+  const [descriptionOpen, setDescriptionOpen] = useKept<boolean | null>(`${id} description`, () =>
+    folds.includes('detail') ? true : null
+  )
+  const [historyOpen, setHistoryOpen] = useKept(`${id} history`, () => folds.includes('history'))
+  const [historyAll, setHistoryAll] = useKept(`${id} all history`, () => false)
   const now = Date.now()
   const decisions = state?.status === 'ready' ? state.detail.decisions : []
   const given = quick !== undefined && typeof quick === 'string'
   const failed = quick !== undefined && typeof quick !== 'string' ? quick.error : null
   const canAnswer = item.status === 'needs_you' && decisions.length > 0 && !given
-  const [held, setHeld] = useState<Record<number, string>>(() =>
+  const [held, setHeld] = useKept<Record<number, string>>(`${id} held`, () =>
     Object.fromEntries(
       (answers ?? []).flatMap((answer) => {
         const at = decisions.findIndex((decision) => plainText(decision.question) === answer.question)
@@ -610,8 +624,8 @@ function Detail({
       })
     )
   )
-  const [typed, setTyped] = useState<Record<number, string>>({})
-  const [reopened, setReopened] = useState<number | null>(null)
+  const [typed, setTyped] = useKept<Record<number, string>>(`${id} typed`, () => ({}))
+  const [reopened, setReopened] = useKept<number | null>(`${id} reopened`, () => null)
   const replyAt = (index: number): string | undefined => {
     if (given && answers)
       return answers.find((answer) => answer.question === plainText(decisions[index]!.question))?.reply
@@ -733,6 +747,7 @@ function Detail({
             ? html`<button class="quiet compact" onClick=${() => onAnswer(answersOf(held))}>${strings.sendNow}</button>`
             : null
   const actions = submit ? html`<div class="actions">${submit}</div>` : null
+  const note = openNote ? html`<p class="note error" role="status">${openNote}</p>` : null
   const sentNote =
     quick === 'sent'
       ? html`<p class="sent"><${Icon} name="check" size=${12} />${strings.sentTo(item.bot)}</p>`
@@ -751,7 +766,7 @@ function Detail({
   if (!state || state.status === 'loading')
     return html`<div class=${`detail${compact ? ' card-detail' : ''}`}>
       <div class="skeleton small" role="status" aria-label=${strings.loadingItem}></div>
-      ${actions}
+      ${actions}${note}
     </div>`
   if (state.status === 'failed')
     return html`<div class=${`detail${compact ? ' card-detail' : ''}`}>
@@ -763,7 +778,7 @@ function Detail({
             </button>`
           : null
       }
-      ${actions}
+      ${actions}${note}
     </div>`
   const { detail } = state
   const asks = detail.decisions.length > 0
@@ -880,11 +895,7 @@ function Detail({
             : null
       }
       ${detail.moreDecisions ? html`<p class="muted small">${strings.moreQuestions(detail.moreDecisions)}</p>` : null}
-      ${
-        asks
-          ? html`${actions} ${sentNote} ${openNote ? html`<p class="note error" role="status">${openNote}</p>` : null}`
-          : null
-      }
+      ${asks ? html`${actions} ${sentNote} ${note}` : null}
     </section>
     ${
       detail.explanation
@@ -900,7 +911,7 @@ function Detail({
           </div>`
         : null
     }
-    ${asks ? null : html`${actions}${openNote ? html`<p class="note error" role="status">${openNote}</p>` : null}`}
+    ${asks ? null : html`${actions}${note}`}
     <${PullRequests} prs=${item.prs} />
     ${
       detail.description
@@ -1022,9 +1033,9 @@ function Row({
   const chip = itemChip(item, now, expanded)
   const errorText = quick && typeof quick === 'object' ? quick.error : null
   const key = itemKey(item)
+  const detailId = `${key} ${item.questionId} ${folds?.seq ?? 0}`
 
   return html`<li
-    id=${`item-${item.number}`}
     class=${[expanded ? 'expanded' : triage ? 'triage' : '', selected ? 'selected' : '', item.status === 'done' ? 'done-item' : ''].join(' ').trim()}
   >
     <button
@@ -1146,7 +1157,8 @@ function Row({
     ${
       expanded
         ? html`<${Detail}
-            key=${folds?.seq ?? 0}
+            key=${detailId}
+            id=${detailId}
             item=${item}
             room=${room}
             state=${detail}
@@ -1218,9 +1230,9 @@ function KanbanCard({
   const chip = itemChip(item, now, expanded)
   const errorText = quick && typeof quick === 'object' ? quick.error : null
   const key = itemKey(item)
+  const detailId = `${key} ${item.questionId} ${folds?.seq ?? 0}`
 
   return html`<li
-    id=${`item-${item.number}`}
     class=${[
       'kcard',
       `st-${item.status}`,
@@ -1344,7 +1356,8 @@ function KanbanCard({
     ${
       expanded
         ? html`<${Detail}
-            key=${folds?.seq ?? 0}
+            key=${detailId}
+            id=${detailId}
             item=${item}
             room=${room}
             state=${detail}
@@ -1447,6 +1460,15 @@ function Group({
   </section>`
 }
 
+const reasonOf = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure))
+
+/** Null once Orca shows the workspace, else why it does not. */
+const jumpFailure = (request: Promise<{ opened: boolean; reason?: string }>, fallback: string) =>
+  request.then((answer) => (answer.opened ? null : (answer.reason ?? fallback)), reasonOf)
+
+const cardButton = (key: string) =>
+  document.querySelector<HTMLButtonElement>(`button.item[data-item-key="${CSS.escape(key)}"]`)
+
 const toggle = (list: GroupKey[], status: GroupKey) =>
   list.includes(status) ? list.filter((s) => s !== status) : [...list, status]
 
@@ -1473,6 +1495,7 @@ export function App({
   const lastSyncAtRef = useRef<number>(0)
   const loadingRef = useRef(false)
   const refreshIfStaleRef = useRef<() => void>(() => undefined)
+  const onVisibleTickRef = useRef<() => void>(() => undefined)
 
   useEffect(() => {
     const el = mainRef.current
@@ -1527,6 +1550,7 @@ export function App({
   const [uncapped, setUncapped] = useState<GroupKey[]>([])
   const [expanded, setExpanded] = useState<string | null>(null)
   const [details, setDetails] = useState<Record<string, DetailState>>({})
+  const [detailRefresh, setDetailRefresh] = useState(0)
   const [openNote, setOpenNote] = useState<{ key: string; text: string } | null>(null)
 
   const [decisionsOpen, setDecisionsOpen] = useState(true)
@@ -1654,8 +1678,8 @@ export function App({
     }
   }
 
-  async function loadHealth(force = false): Promise<void> {
-    setHealthLoading(true)
+  async function loadHealth(force = false, quiet = false): Promise<void> {
+    if (!quiet) setHealthLoading(true)
     try {
       const payload = await orca.plugin.request('board.health', force ? { force: true } : undefined, {
         timeoutMs: 25_000
@@ -1694,14 +1718,14 @@ export function App({
       lastSyncAtRef.current = now
       setClockNow(now)
       setOpenBoard(next)
-      if (force) setDetails({})
-      setError(null)
+      if (force) setDetailRefresh((count) => count + 1)
+      setError(next.error ?? null)
       if ((next.doneWindowDays ?? 0) > 0) void loadDone(force)
       else setDoneState({ doneItems: [], doneWindowDays: 0, loadedAt: next.loadedAt, loading: false })
       void loadHealth(force)
       void loadProposals(force)
     } catch (failure) {
-      const message = failure instanceof Error ? failure.message : String(failure)
+      const message = reasonOf(failure)
       if (!hasBoardRef.current && attempt < FIRST_READ_RETRIES && !NON_RETRYABLE_ERROR.test(message)) {
         retrying = true
         retry.current = setTimeout(() => void refresh(attempt + 1, force), RETRY_AFTER_MS)
@@ -1721,6 +1745,13 @@ export function App({
     if (Date.now() - lastSyncAtRef.current >= STALE_RETURN_REFRESH_MS) {
       void refresh(FIRST_READ_RETRIES)
     }
+  }
+  onVisibleTickRef.current = () => {
+    setClockNow(Date.now())
+    if (error !== null && !loadingRef.current) void refresh(FIRST_READ_RETRIES)
+    // the worker reads done items, health and proposals only for a panel that asks: a board that
+    // stays on screen untouched, such as on a second monitor, has to ask too
+    else void loadHealth(false, true)
   }
 
   const [seen, setSeen] = useState<Record<string, string> | null>(null)
@@ -1762,12 +1793,12 @@ export function App({
     void orca.host.call('storage.set', { key: SEEN_KEY, value: first }).catch(() => undefined)
   }, [board, seenState])
 
-  const [announce, setAnnounce] = useState<string | null>(null)
+  const [announce, setAnnounce] = useState<{ text: string; failed: boolean } | null>(null)
   const announceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  function say(text: string): void {
+  function say(text: string, failed = false): void {
     clearTimeout(announceTimer.current)
-    setAnnounce(text)
-    announceTimer.current = setTimeout(() => setAnnounce((current) => (current === text ? null : current)), 6_000)
+    setAnnounce({ text, failed })
+    announceTimer.current = setTimeout(() => setAnnounce(null), 6_000)
   }
 
   // Render-independent 4-second undo queue for Needs-you item answers (survives Phase B pushes!)
@@ -1876,9 +1907,7 @@ export function App({
     const key = itemKey(item)
     answerQueueRef.current!.undo(key)
     setAnnounce(null)
-    if (expanded !== key) {
-      document.querySelector<HTMLButtonElement>(`button.item[data-item-key="${CSS.escape(key)}"]`)?.focus()
-    }
+    if (expanded !== key) cardButton(key)?.focus()
   }
 
   function sendNowQuick(item: BotItem): void {
@@ -1899,48 +1928,65 @@ export function App({
     return entry
   }
 
-  async function toggleItem(item: BotItem): Promise<void> {
+  function toggleItem(item: BotItem): void {
     const key = itemKey(item)
     if (expanded === key) return setExpanded(null)
     markSeen(item)
     setExpanded(key)
     setOpenNote(null)
-    if (details[key]?.status === 'ready') return
-    setDetails((all) => ({ ...all, [key]: { status: 'loading' } }))
-    try {
-      const detail = await orca.plugin.request('item.show', { number: item.number, ...targetOf(item) })
-      setDetails((all) => ({ ...all, [key]: { status: 'ready', detail } }))
-    } catch (failure) {
-      const reason = failure instanceof Error ? failure.message : String(failure)
-      setDetails((all) => ({ ...all, [key]: { status: 'failed', reason } }))
+  }
+
+  // read when the item opens, and again whenever it changes or the board is refreshed; what was read
+  // before stays on screen meanwhile, unless the bot now asks something else
+  const openItem = expanded
+    ? [...(board?.items ?? []), ...(board?.doneItems ?? [])].find((item) => itemKey(item) === expanded)
+    : undefined
+  const detailRead = useRef(0)
+  useEffect(() => {
+    if (!openItem) return
+    const read = ++detailRead.current
+    const { questionId } = openItem
+    const settle = (next: DetailState) => {
+      if (read !== detailRead.current) return
+      setDetails((all) => {
+        const known = all[expanded!]
+        const current = known?.status === 'ready' && known.questionId === questionId
+        return next.status !== 'ready' && current ? all : { ...all, [expanded!]: next }
+      })
     }
+    settle({ status: 'loading' })
+    orca.plugin.request('item.show', { number: openItem.number, ...targetOf(openItem) }).then(
+      (detail) => settle({ status: 'ready', detail, questionId }),
+      (failure) => settle({ status: 'failed', reason: reasonOf(failure) })
+    )
+  }, [expanded, openItem?.status, openItem?.questionId, openItem?.updatedAt, detailRefresh])
+
+  /** Why something asked from a card did not happen: on the card when it is open, else in the announce line. */
+  function explain(item: BotItem, reason: string): void {
+    const key = itemKey(item)
+    if (expandedRef.current === key) setOpenNote({ key, text: reason })
+    else say(reason, true)
   }
 
   async function openChat(item: BotItem): Promise<void> {
     if (!item.chatId) return
-    const key = itemKey(item)
-    try {
-      const answer = await orca.plugin.request('chat.open', { chatId: item.chatId, ...targetOf(item) })
-      setOpenNote(answer.opened ? null : { key, text: answer.reason ?? t().panel.chatNotOpened })
-    } catch (failure) {
-      setOpenNote({ key, text: failure instanceof Error ? failure.message : String(failure) })
-    }
+    setOpenNote(null)
+    const request = orca.plugin.request('chat.open', { chatId: item.chatId, ...targetOf(item) })
+    const reason = await jumpFailure(request, t().panel.chatNotOpened)
+    if (reason) explain(item, reason)
   }
 
   async function openBotChatByName(bot: string): Promise<void> {
-    try {
-      await orca.plugin.request('bot.openChat', { bot })
-    } catch {
-      // ignore if bot chat unavailable
-    }
+    const reason = await jumpFailure(orca.plugin.request('bot.openChat', { bot }), t().panel.chatNotOpened)
+    if (reason) say(`${bot} · ${reason}`, true)
   }
 
   async function openWorkspace(workspaceId: string, host: string | null): Promise<void> {
-    try {
-      await orca.plugin.request('workspace.open', { workspaceId, host })
-    } catch {
-      // ignore unavailable workspaces
-    }
+    const reason = await jumpFailure(
+      orca.plugin.request('workspace.open', { workspaceId, host }),
+      t().overview.noTarget
+    )
+    if (reason) say(reason, true)
   }
 
   async function openWideBoardTab(): Promise<void> {
@@ -1948,7 +1994,7 @@ export function App({
       const res = await orca.plugin.request('board.openWide', undefined)
       if (!res.opened && res.reason) setError(res.reason)
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure))
+      setError(reasonOf(failure))
     }
   }
 
@@ -1958,7 +2004,7 @@ export function App({
       setOpenBoard(await orca.plugin.request('item.snooze', { number: item.number, until, ...targetOf(item) }))
       if (until !== null) setExpanded(null)
     } catch (failure) {
-      setOpenNote({ key: itemKey(item), text: failure instanceof Error ? failure.message : String(failure) })
+      explain(item, reasonOf(failure))
     }
   }
 
@@ -1995,7 +2041,7 @@ export function App({
       lastSyncAtRef.current = now
       setClockNow(now)
       setOpenBoard(next)
-      setError(null)
+      setError(next.error ?? null)
       loadingRef.current = false
       setLoading(false)
     })
@@ -2044,32 +2090,24 @@ export function App({
     clearTimeout(focusTimer.current)
     if (focus.unfold === false) {
       setSelected(k)
-      focusTimer.current = setTimeout(
-        () => document.querySelector<HTMLButtonElement>(`button.item[data-item-key="${CSS.escape(k)}"]`)?.focus(),
-        100
-      )
+      focusTimer.current = setTimeout(() => cardButton(k)?.focus(), 100)
       return
     }
-    if (expanded !== k) void toggleItem(item)
-    focusTimer.current = setTimeout(
-      () => document.getElementById(`item-${item.number}`)?.scrollIntoView({ block: 'start' }),
-      100
-    )
+    if (expanded !== k) toggleItem(item)
+    focusTimer.current = setTimeout(() => cardButton(k)?.closest('li')?.scrollIntoView({ block: 'start' }), 100)
   }, [focus, board])
 
-  // Kept panels (`whenHidden: "keep"`) rely on worker pushes instead of frame-side polling loops:
-  // load once on mount, catch up lazily when the user returns to a stale panel, and tick relative
-  // timestamps locally at 1/min only when visible with non-zero layout width.
+  // Load once on mount, then rely on worker pushes; catch up when the user returns to a stale panel.
+  // The one frame-side loop runs once a minute and only on screen: a hidden kept panel
+  // (`whenHidden: "keep"`) has no layout width, and stays silent.
   useEffect(() => {
     void refresh()
     const onReturn = () => {
       if (document.visibilityState === 'visible') refreshIfStaleRef.current()
     }
     const tick = setInterval(() => {
-      if (document.visibilityState === 'visible' && (mainRef.current?.clientWidth ?? 0) > 0) {
-        setClockNow(Date.now())
-      }
-    }, RELATIVE_TICK_MS)
+      if (document.visibilityState === 'visible' && (mainRef.current?.clientWidth ?? 0) > 0) onVisibleTickRef.current()
+    }, VISIBLE_TICK_MS)
     window.addEventListener('focus', onReturn)
     document.addEventListener('visibilitychange', onReturn)
     return () => {
@@ -2155,8 +2193,8 @@ export function App({
         item.quickReply
       )
         quickAnswer(item)
-      else if (key === 'ArrowRight' && openKey !== itemKey(item)) void toggleItem(item)
-      else if ((key === 'ArrowLeft' || key === 'Escape') && openKey === itemKey(item)) void toggleItem(item)
+      else if (key === 'ArrowRight' && openKey !== itemKey(item)) toggleItem(item)
+      else if ((key === 'ArrowLeft' || key === 'Escape') && openKey === itemKey(item)) toggleItem(item)
       else if (key === 'r' && item.status === 'needs_you') void snooze(item, snoozeChoices(Date.now())[0]!.until)
       else if (key === 'c' && item.chatId) void openChat(item)
       else return
@@ -2180,7 +2218,8 @@ export function App({
     ? board.items.filter((item) => item.status === 'needs_you' && !isSnoozed(item, board.loadedAt)).length
     : 0
   const visibleOpenTotal = board
-    ? board.items.filter((item) => !isSnoozed(item, board.loadedAt)).length - (view?.hiddenPmoCount ?? 0)
+    ? board.items.filter((item) => !isSnoozed(item, board.loadedAt) && (showPmoCarriers || !isHiddenPmoCarrier(item)))
+        .length
     : 0
 
   const topBar = html`<header class="topbar">
@@ -2276,6 +2315,13 @@ export function App({
   const doneWindowDays = board.doneWindowDays ?? 0
   const doneTotal = (board.doneItems ?? []).length
   const discoveredBots = allDiscoveredBots(board)
+  const unread = [
+    ...board.failures,
+    // the history of a bot that is not readable at all needs no second line
+    ...(doneState?.failures ?? [])
+      .filter((failure) => !board.failures.some((other) => other.bot === failure.bot))
+      .map(({ bot, reason }) => ({ bot: `${bot} · ${t().status.done}`, reason }))
+  ]
   const filterActive = view.bot !== null || view.team !== null || query.trim().length > 0
   const panorama = activeTab === 'overview'
   const showFilterStrip = !panorama && activeTab !== 'pmo' && (isWide || filterOpen || filterActive)
@@ -2747,17 +2793,19 @@ export function App({
           </dl>`
         : null
     }
-    <p class="announce" role="status" aria-live="polite">${announce ?? ''}</p>
+    <p class=${`announce${announce?.failed ? ' failed' : ''}`} role="status" aria-live="polite">
+      ${announce?.text ?? ''}
+    </p>
     ${
       swimlaneSettingError
         ? html`<div class="notice danger" role="status">${strings.swimlanes.invalidSetting(swimlaneSettingError)}</div>`
         : null
     }
     ${
-      board.failures.length
+      unread.length
         ? html`<div class="notice" role="status">
             <strong>${strings.partial}</strong
-            >${board.failures.map((failure) => html`<div>${strings.failure(failure.bot, failure.reason)}</div>`)}
+            >${unread.map((failure) => html`<div>${strings.failure(failure.bot, failure.reason)}</div>`)}
           </div>`
         : null
     }
