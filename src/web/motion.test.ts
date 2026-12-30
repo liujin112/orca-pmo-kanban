@@ -130,10 +130,10 @@ test('a press on a card that slides means it once it has been there for a moment
 
 type Places = Record<string, [list: string, x: number, y: number]>
 type Spot = { x: number; y: number }
-type Timing = { id: string; duration: number; delay?: number }
+type Timing = { id: string; duration: number; delay?: number; composite?: string }
 type Motion = {
   id: string
-  effect: { target: object }
+  effect: { target: object; composite: string | undefined }
   playState: string
   currentTime: number
   pause: () => void
@@ -171,13 +171,13 @@ function setUp(places: Places) {
   let opened: string | null = null
 
   let motions: Motion[] = []
-  function startMotion(target: object, frames: unknown, { id, duration, delay = 0 }: Timing): Motion {
+  function startMotion(target: object, frames: unknown, { id, duration, delay = 0, composite }: Timing): Motion {
     const [, x = 0, y = 0] = /translate\((-?[\d.]+)px,(-?[\d.]+)px\)/.exec(JSON.stringify(frames)) ?? []
     let time = 0
     let state = 'running'
     const motion: Motion = {
       id,
-      effect: { target },
+      effect: { target, composite },
       letsThrough: JSON.stringify(frames).includes('"pointerEvents":"none"'),
       get playState() {
         return state
@@ -322,17 +322,17 @@ function setUp(places: Places) {
       const { left, top } = cards.get(key)!.getBoundingClientRect()
       return { x: left + 50, y: top + down }
     },
-    fire(type: string, at: Spot, { inside = false, detail = 0 } = {}): string | null {
+    fire(type: string, at: Spot, { inside = false, detail = 0, late = 0 } = {}): string | null {
       const card = cardAt(at)
       const target = card ? (inside ? card.reply : card.item) : { closest: () => null }
       let stopped = false
       const stops = { preventDefault: () => (stopped = true), stopImmediatePropagation: () => {} }
-      listeners[type]?.({ type, detail, target, clientX: at.x, clientY: at.y, timeStamp: clock, ...stops })
+      listeners[type]?.({ type, detail, target, clientX: at.x, clientY: at.y, timeStamp: clock - late, ...stops })
       return stopped || !card ? null : card.key
     },
     /** Which card a press opens, if any. As with a finger, the click goes to what is there once the press ends. */
-    press(at: Spot, { inside = false, held = 48 } = {}): string | null {
-      page.fire('pointerdown', at, { inside })
+    press(at: Spot, { inside = false, held = 48, late = 0 } = {}): string | null {
+      page.fire('pointerdown', at, { inside, late })
       page.run(held)
       page.fire('pointerup', at, { inside })
       const down = page.fire('mousedown', at, { inside, detail: 1 })
@@ -401,6 +401,21 @@ test('a press that ends on another card, or finds one that has only just come, o
       page.run(ms)
       assert.equal(page.press(page.on('Marble:528')), opened)
     })
+})
+
+test('no card moves on the screen without the page, so a press finds what shows even while the page is busy', () => {
+  finished(16, () => {
+    const moving = document.getAnimations().filter(({ id }) => id === 'glide')
+    // one card flies, and one makes room for it
+    assert.equal(moving.length, 2)
+    // the browser goes on by itself with motion of any other kind
+    for (const { effect } of moving) assert.equal((effect as KeyframeEffect).composite, 'add')
+  })
+})
+
+test('a press that a busy page comes to late is judged by what had shown when it was made', () => {
+  // the card was over Marble:528 until 283 ms, and the page looks at a press from 360 ms only at 560
+  finished(560, (page) => assert.equal(page.press(page.on('Marble:528'), { late: 200 }), null))
 })
 
 test('a card can be pressed right after the person scrolls to it, or an update scrolls along with it', () => {
