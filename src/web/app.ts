@@ -1,12 +1,12 @@
-// PMO Kanban UI (v0.2.0): narrow-sidebar-first (320px-380px) design that expands cleanly into a
-// full-width multi-column Kanban & Swimlane Matrix in wide containers (>= 680px or `.pmoboard`).
+// PMO Kanban UI. The sidebar panel and the `.pmoboard` tab run the same component, and the size of the
+// frame alone picks the layout: one list below 680px, status columns that all fit the width above it.
 // Includes Inbox triage, collapsible vertical Swimlane accordion (narrow) / Kanban & Matrix (wide),
 // dedicated PMO Proposals tab with 4-second undo dispatch, Micro Health Pill, and reliable
 // single/multi-question Needs-you replies across local and paired remote Orca servers.
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact.mjs'
-import { compareItems, targetOf, whenLabel } from '../items'
+import { ALL_STATUSES, compareItems, STATUSES, targetOf, whenLabel } from '../items'
 import { t } from '../i18n'
-import { matchSwimlane, resolveSwimlanesState, type StoredSwimlanes } from '../swimlanes'
+import { matchSwimlane, resolveSwimlanesState, type StoredSwimlanes, type SwimlaneBucket } from '../swimlanes'
 import type {
   Board,
   BotItem,
@@ -34,17 +34,21 @@ import { SwimlaneModal } from './swimlane-modal'
 import {
   allDiscoveredBots,
   askOf,
+  boardLayout,
   buildKanbanView,
   buildSwimlanesView,
   buildView,
   DEFAULT_OPEN,
   isSnoozed,
   laneFlatItems,
+  listRoom,
+  MAX_PX,
   moreLabel,
   prSummary,
   resolveTabState,
   snoozeChoices,
   toBoardDocView,
+  WIDE_PX,
   type BotChip,
   type Choices,
   type GroupChip,
@@ -56,7 +60,6 @@ import {
 const STALE_RETURN_REFRESH_MS = 60_000
 /** While on screen: relative ages move on, and the worker hears that somebody is still looking. */
 const VISIBLE_TICK_MS = 60_000
-const WIDE_BREAKPOINT_PX = 680
 const SEEN_KEY = 'pmo:seen'
 const SWIMLANES_KEY = 'pmo:swimlanes'
 const UI_STATE_KEY = 'pmo:uiState'
@@ -171,6 +174,22 @@ function StatusRing({ status, size = 14 }: { status: GroupKey; size?: number }) 
     ${status === 'in_progress' ? html`<path d="M7 3.5 A3.5 3.5 0 0 1 7 10.5 Z" fill=${color} />` : null}
     ${status === 'waiting' ? html`<path d="M7 7 L7 3.5 A3.5 3.5 0 0 1 10.5 7 Z" fill=${color} />` : null}
   </svg>`
+}
+
+type StatusCount = { status: ItemStatus; label: string; count: number | string }
+
+/** How many items stand in each status, zeros included: in words for the board, rings and numbers for a lane. */
+function StatusCounts({ counts, words = false }: { counts: StatusCount[]; words?: boolean }) {
+  return html`<span class=${words ? 'status-totals tabular' : 'status-counts tabular'}>
+    ${counts.map(
+      ({ status, label, count }) =>
+        html`<span class=${`status-count${count ? '' : ' none'}`} title=${`${label} ${count}`}>
+          <${StatusRing} status=${status} size=${words ? 14 : 12} />
+          <span class=${words ? 'status-word' : 'visually-hidden'}>${label}</span>
+          <b>${count}</b>
+        </span>`
+    )}
+  </span>`
 }
 
 function Avatar({ name, src, size }: { name: string; src: string | null; size: number }) {
@@ -317,23 +336,27 @@ function BotStrip({
           onClick=${() => onPick(current.group === team.id ? EVERY_BOT : { bot: null, group: team.id })}
         >
           <${GroupFaces} members=${team.members} size=${22} />
+          <span class="bot-name">${team.name}</span>
           ${count(team.needsYou)}
         </button>`
     )}
     ${teams.length && bots.length ? html`<span class="strip-divider" aria-hidden="true"></span>` : null}
-    ${bots.map(
-      (bot) =>
-        html`<button
-          class="bot"
-          aria-pressed=${current.bot === bot.name}
-          title=${strings.botTitle(bot.name, bot.needsYou, bot.open)}
-          aria-label=${strings.botLabel(bot.name, bot.needsYou)}
-          onClick=${() => onPick(current.bot === bot.name ? EVERY_BOT : { bot: bot.name, group: null })}
-        >
-          <${Avatar} name=${bot.name} src=${bot.avatar} size=${22} />
-          ${count(bot.needsYou)}
-        </button>`
-    )}
+    ${bots.map((bot) => {
+      const live = bot.running ? ` · ${strings.health.working(bot.running)}` : ''
+      return html`<button
+        class="bot"
+        aria-pressed=${current.bot === bot.name}
+        title=${strings.botTitle(bot.name, bot.needsYou, bot.open) + live}
+        aria-label=${strings.botLabel(bot.name, bot.needsYou) + live}
+        onClick=${() => onPick(current.bot === bot.name ? EVERY_BOT : { bot: bot.name, group: null })}
+      >
+        <span class=${`bot-face${live ? ' live' : ''}`}
+          ><${Avatar} name=${bot.name} src=${bot.avatar} size=${22}
+        /></span>
+        <span class="bot-name">${bot.name}</span>
+        ${count(bot.needsYou)}
+      </button>`
+    })}
   </div>`
 }
 
@@ -987,6 +1010,7 @@ function Row({
   item,
   room,
   avatar,
+  laneTag,
   now,
   showBot,
   showStatusDot = false,
@@ -1010,6 +1034,7 @@ function Row({
   item: BotItem
   room: string | null
   avatar: string | null
+  laneTag?: { name: string; color: string } | null
   now: number
   showBot: boolean
   showStatusDot?: boolean
@@ -1069,9 +1094,9 @@ function Row({
           >${item.title}</span
         >
         ${
-          !expanded && (by || ask)
+          !expanded && (by || ask || laneTag)
             ? html`<span class="ask clamp1"
-                >${by ? html`<span class="by">${by}</span>` : null}${by && ask ? ' · ' : ''}${ask ?? ''}</span
+                >${laneTag ? html`<span class=${`lane-tag lane-c-${laneTag.color}`}>${laneTag.name}</span> ` : null}${by ? html`<span class="by">${by}</span>` : null}${by && ask ? ' · ' : ''}${ask ?? ''}</span
               >`
             : null
         }
@@ -1182,7 +1207,7 @@ function Row({
   </li>`
 }
 
-/** Card representation for wide Kanban and Swimlane Matrix columns. */
+/** An open item in a wide status column. Finished ones are `Row`s: many, and short. */
 function KanbanCard({
   item,
   room,
@@ -1231,7 +1256,6 @@ function KanbanCard({
   const triage = !expanded && item.status === 'needs_you' && !isSnoozed(item, now)
   const ask = askOf(item)
   const strings = t().panel
-  const timeStamp = item.status === 'done' ? (item.closedAt ?? item.updatedAt ?? item.createdAt) : item.createdAt
   const chip = itemChip(item, now, expanded)
   const errorText = quick && typeof quick === 'object' ? quick.error : null
   const key = itemKey(item)
@@ -1259,7 +1283,7 @@ function KanbanCard({
       <div class="kcard-top">
         <${Avatar} name=${item.bot} src=${avatar} size=${20} />
         <span class="kcard-bot clamp1">${holder(item, room)}</span>
-        <span class="age tabular">${whenLabel(timeStamp, now)}</span>
+        <span class="age tabular">${whenLabel(item.createdAt, now)}</span>
       </div>
       <div class=${`kcard-title${expanded ? '' : ' clamp2'}`}>
         ${fresh ? html`<span class="fresh" title=${strings.newSince}><span class="visually-hidden">${strings.newPrefix}</span></span>` : null}
@@ -1268,15 +1292,10 @@ function KanbanCard({
       ${!expanded && ask ? html`<p class="kcard-ask clamp2">${ask}</p>` : null}
       ${!expanded && errorText ? html`<p class="row-err-inline clamp1">${errorText}</p>` : null}
       ${
-        !expanded && (chip || laneTag || item.status === 'done')
+        !expanded && (chip || laneTag)
           ? html`<div class="kcard-meta">
               ${laneTag ? html`<span class=${`lane-tag lane-c-${laneTag.color}`}>${laneTag.name}</span>` : null}
               ${chip ? html`<span class=${`chip ${chip.tone}`.trim()} title=${chip.title}>${chip.text}</span>` : null}
-              ${
-                item.status === 'done'
-                  ? html`<span class="chip success">${strings.completedAt(whenLabel(timeStamp, now))}</span>`
-                  : null
-              }
             </div>`
           : null
       }
@@ -1415,7 +1434,7 @@ function Group({
   onToggle: () => void
   onMore: () => void
 }) {
-  return html`<section class="group">
+  return html`<section class=${`group group-${group.status}`}>
     <button class="group-head" aria-expanded=${group.open} onClick=${onToggle}>
       <span class="chevron"><${Icon} name="chevron" size=${12} /></span>
       <${StatusRing} status=${group.status} />
@@ -1493,8 +1512,8 @@ export function App({
 }) {
   const initialState = resolveTabState(defaultView)
   const mainRef = useRef<HTMLElement | null>(null)
-  const [containerWidth, setContainerWidth] = useState<number>(surface === 'editor' ? 1024 : 360)
-  const isWide = surface === 'editor' || containerWidth >= WIDE_BREAKPOINT_PX
+  const [size, setSize] = useState(surface === 'editor' ? { width: 1024, height: 768 } : { width: 360, height: 720 })
+  const isWide = size.width >= WIDE_PX
   const wasZeroWidthRef = useRef(false)
   const [clockNow, setClockNow] = useState<number>(() => Date.now())
   const lastSyncAtRef = useRef<number>(0)
@@ -1506,12 +1525,14 @@ export function App({
     const el = mainRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
     const update = () => {
-      const width = el.clientWidth
-      if (width <= 0) {
+      if (el.clientWidth <= 0) {
         wasZeroWidthRef.current = true
         return
       }
-      setContainerWidth((prev) => (prev === width ? prev : width))
+      // the frame, not the content: a scrollbar that comes or goes must not flip the layout back and forth
+      const width = Math.min(window.innerWidth, MAX_PX)
+      const height = window.innerHeight
+      setSize((was) => (was.width === width && was.height === height ? was : { width, height }))
       if (wasZeroWidthRef.current) {
         wasZeroWidthRef.current = false
         refreshIfStaleRef.current()
@@ -1520,7 +1541,11 @@ export function App({
     update()
     const ro = new ResizeObserver(update)
     ro.observe(el)
-    return () => ro.disconnect()
+    window.addEventListener('resize', update)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', update)
+    }
   }, [surface])
 
   const [openBoard, setOpenBoard] = useState<Board | null>(null)
@@ -1551,7 +1576,9 @@ export function App({
   const [query, setQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
   const [showPmoCarriers, setShowPmoCarriers] = useState(false)
-  const [open, setOpen] = useState<GroupKey[]>(DEFAULT_OPEN)
+  // a wide frame has room for every group, a sidebar starts with what needs attention; a fold made by hand stays
+  const [folds, setFolds] = useState<Partial<Record<GroupKey, boolean>>>({})
+  const unfold = (key: GroupKey) => setFolds((all) => (all[key] ? all : { ...all, [key]: true }))
   const [uncapped, setUncapped] = useState<GroupKey[]>([])
   const [expanded, setExpanded] = useState<string | null>(null)
   const [details, setDetails] = useState<Record<string, DetailState>>({})
@@ -1568,6 +1595,7 @@ export function App({
   const [swimlaneSettingError, setSwimlaneSettingError] = useState<string | null>(null)
   const [modalOpen, setModalOpen] = useState(false)
   const [collapsedLanes, setCollapsedLanes] = useState<Record<string, boolean>>({})
+  const [allDone, setAllDone] = useState<Record<string, boolean>>({})
   const [snoozedShelfOpen, setSnoozedShelfOpen] = useState(false)
 
   // Sync external `.pmoboard` doc updates when running inside custom editor
@@ -1935,6 +1963,10 @@ export function App({
 
   function toggleItem(item: BotItem): void {
     const key = itemKey(item)
+    // a card that folds above this one, or a column that widens, must not move it from under the pointer
+    const topOf = () => cardButton(key)?.getBoundingClientRect().top
+    const top = topOf()
+    if (top !== undefined) requestAnimationFrame(() => window.scrollBy(0, (topOf() ?? top) - top))
     if (expanded === key) return setExpanded(null)
     markSeen(item)
     setExpanded(key)
@@ -1965,6 +1997,16 @@ export function App({
       (failure) => settle({ status: 'failed', reason: reasonOf(failure) })
     )
   }, [expanded, openItem?.status, openItem?.questionId, openItem?.updatedAt, detailRefresh])
+
+  // the other layout draws the cards anew: keep the open one on screen, and the caret in its reply
+  const crossing = useRef<{ wide: boolean; own: string | undefined }>({ wide: isWide, own: undefined })
+  if (crossing.current.wide !== isWide)
+    crossing.current = { wide: isWide, own: (document.activeElement as HTMLElement | null)?.dataset.own }
+  useEffect(() => {
+    const card = expanded ? cardButton(expanded)?.closest('li') : null
+    card?.scrollIntoView({ block: 'nearest' })
+    card?.querySelector<HTMLInputElement>(`input[data-own="${crossing.current.own}"]`)?.focus()
+  }, [isWide])
 
   /** Why something asked from a card did not happen: on the card when it is open, else in the announce line. */
   function explain(item: BotItem, reason: string): void {
@@ -2035,8 +2077,7 @@ export function App({
   useEffect(() => {
     if (expanded === null || !board) return
     const item = board.items.find((candidate) => itemKey(candidate) === expanded)
-    if (!item || isSnoozed(item, board.loadedAt)) return
-    setOpen((list) => (list.includes(item.status) ? list : [...list, item.status]))
+    if (item && !isSnoozed(item, board.loadedAt)) unfold(item.status)
   }, [board])
 
   useEffect(() => {
@@ -2089,7 +2130,7 @@ export function App({
     setQuery('')
     if (activeTab === 'pmo' || activeTab === 'overview') setActiveTab('inbox')
     const key: GroupKey = isSnoozed(item, Date.now()) ? 'snoozed' : item.status
-    setOpen((list) => (list.includes(key) ? list : [...list, key]))
+    unfold(key)
     setUncapped((list) => (list.includes(key) ? list : [...list, key]))
     if (key === 'snoozed') setSnoozedShelfOpen(true)
     if (item.status === 'done') setShowDone(true)
@@ -2129,11 +2170,13 @@ export function App({
     }
   }, [])
 
-  const view = useMemo(
-    () =>
-      board ? buildView(board, { ...scope, open, uncapped, includeDone: showDone, query, showPmoCarriers }) : null,
-    [board, scope, open, uncapped, showDone, query, showPmoCarriers]
-  )
+  const view = useMemo(() => {
+    if (!board) return null
+    const groups: GroupKey[] = [...ALL_STATUSES, 'snoozed']
+    const open = groups.filter((key) => folds[key] ?? (isWide ? key !== 'snoozed' : DEFAULT_OPEN.includes(key)))
+    const roomFor = isWide ? listRoom(size.width, size.height) : { open: 0, done: 0 }
+    return buildView(board, { ...scope, open, uncapped, roomFor, includeDone: showDone, query, showPmoCarriers })
+  }, [board, scope, folds, isWide, uncapped, size, showDone, query, showPmoCarriers])
 
   const kanban = useMemo(
     () =>
@@ -2308,8 +2351,8 @@ export function App({
   </header>`
 
   if (!board || !view || !kanban || !swimlanesView) {
-    return html`<main ref=${mainRef} class=${isWide ? 'wide-main is-wide' : 'is-narrow'}>
-      ${topBar}
+    return html`<main ref=${mainRef} class=${isWide ? 'is-wide' : 'is-narrow'}>
+      <div class="head">${topBar}</div>
       ${
         error
           ? html`<div class="notice danger" role="alert"><strong>${strings.cannotRead}</strong>${error}</div>`
@@ -2322,8 +2365,12 @@ export function App({
 
   const displayNow = Math.max(board.loadedAt, clockNow)
   const doneWindowDays = board.doneWindowDays ?? 0
-  const doneFound = (board.doneItems ?? []).length
-  const doneTotal = doneState?.truncated ? `${doneFound}+` : doneFound
+  /** Still unread, or a floor when one of these bots finished more than is listed. */
+  const doneCount = (items: BotItem[], bots = (!filterActive && doneState?.truncated) || []): number | string => {
+    if (doneLoading && doneState === null) return '…'
+    const more = doneState?.truncated?.some((bot) => bots.includes(bot) || items.some((item) => item.bot === bot))
+    return more ? `${items.length}+` : items.length
+  }
   const discoveredBots = allDiscoveredBots(board)
   const unread = [
     ...board.failures,
@@ -2418,8 +2465,44 @@ export function App({
     />`
   }
 
-  const renderSnoozedShelf = (snoozed: BotItem[]) =>
-    snoozed.length
+  const renderRow = (item: BotItem, inLane = false, laneTag: ReturnType<typeof laneTagFor> = null) => {
+    const key = itemKey(item)
+    return html`<${Row}
+      key=${key}
+      item=${item}
+      room=${board.groups.find((entry) => entry.id === item.groupId)?.name ?? null}
+      avatar=${board.avatars[item.bot] ?? null}
+      laneTag=${laneTag}
+      now=${displayNow}
+      showBot=${view.bot === null}
+      showStatusDot=${inLane}
+      expanded=${rowActions.expanded === key}
+      detail=${rowActions.details[key]}
+      openNote=${rowActions.openNote?.key === key ? rowActions.openNote.text : null}
+      folds=${rowActions.foldsOpen?.key === key ? rowActions.foldsOpen : null}
+      snoozedHere=${board.snoozedHere.includes(item.number)}
+      fresh=${rowActions.fresh(item)}
+      quick=${rowActions.quick(item)}
+      answers=${rowActions.answers(item)}
+      selected=${rowActions.selected === key}
+      onToggle=${() => rowActions.onToggle(item)}
+      onOpenChat=${() => rowActions.onOpenChat(item)}
+      onSnooze=${(until: number | null) => rowActions.onSnooze(item, until)}
+      onQuick=${() => rowActions.onQuick(item)}
+      onAnswer=${(answers: Answer[]) => rowActions.onQuick(item, answers)}
+      onUndo=${() => rowActions.onUndo(item)}
+      onSendNow=${() => rowActions.onSendNow(item)}
+    />`
+  }
+
+  const renderEmpty = () =>
+    html`<div class="empty">
+      <strong>${view.empty === 'none' ? strings.nothing : strings.noneFiltered}</strong>
+      <span class="muted">${view.empty === 'none' ? strings.carryOn : strings.pickOther}</span>
+    </div>`
+
+  const renderSnoozedShelf = () =>
+    kanban.snoozed.length
       ? html`<section class="snoozed-shelf">
           <button
             class="group-head"
@@ -2429,38 +2512,12 @@ export function App({
             <span class="chevron"><${Icon} name="chevron" size=${12} /></span>
             <${StatusRing} status="snoozed" />
             <span class="group-label">${t().snoozedGroup}</span>
-            <span class="group-count tabular">${snoozed.length}</span>
+            <span class="group-count tabular">${kanban.snoozed.length}</span>
           </button>
           ${
             snoozedShelfOpen
               ? html`<ul class="rows">
-                  ${snoozed.map((item) => {
-                    const key = itemKey(item)
-                    return html`<${Row}
-                      key=${key}
-                      item=${item}
-                      room=${board.groups.find((entry) => entry.id === item.groupId)?.name ?? null}
-                      avatar=${board.avatars[item.bot] ?? null}
-                      now=${displayNow}
-                      showBot=${view.bot === null}
-                      expanded=${rowActions.expanded === key}
-                      detail=${rowActions.details[key]}
-                      openNote=${rowActions.openNote?.key === key ? rowActions.openNote.text : null}
-                      folds=${rowActions.foldsOpen?.key === key ? rowActions.foldsOpen : null}
-                      snoozedHere=${board.snoozedHere.includes(item.number)}
-                      fresh=${false}
-                      quick=${rowActions.quick(item)}
-                      answers=${rowActions.answers(item)}
-                      selected=${rowActions.selected === key}
-                      onToggle=${() => rowActions.onToggle(item)}
-                      onOpenChat=${() => rowActions.onOpenChat(item)}
-                      onSnooze=${(until: number | null) => rowActions.onSnooze(item, until)}
-                      onQuick=${() => rowActions.onQuick(item)}
-                      onAnswer=${(answers: Answer[]) => rowActions.onQuick(item, answers)}
-                      onUndo=${() => rowActions.onUndo(item)}
-                      onSendNow=${() => rowActions.onSendNow(item)}
-                    />`
-                  })}
+                  ${kanban.snoozed.map((item) => renderRow(item))}
                 </ul>`
               : null
           }
@@ -2477,258 +2534,212 @@ export function App({
         </div>`
       : null
 
-  const renderNarrowLanesAccordion = () =>
-    html`<div class="lane-accordion-list">
-      ${
-        swimlanesView.lanes.length === 0
-          ? html`<div class="empty">
-              <strong>${strings.noneFiltered}</strong>
-              <span class="muted">${strings.pickOther}</span>
-            </div>`
-          : swimlanesView.lanes.map((lane) => {
-              const collapsed = Boolean(collapsedLanes[lane.id])
-              const flatItems = laneFlatItems(lane, showDone && doneWindowDays > 0)
-              const activeCount = lane.counts.inProgress + lane.counts.waiting + lane.counts.planned
-              return html`<section class=${`lane-acc lane-c-${lane.color}`} key=${lane.id}>
-                <button
-                  class="lane-acc-head"
-                  aria-expanded=${!collapsed}
-                  onClick=${() => setCollapsedLanes((all) => ({ ...all, [lane.id]: !collapsed }))}
-                >
-                  <span class="lane-dot" aria-hidden="true"></span>
-                  <span class="chevron"><${Icon} name="chevron" size=${11} /></span>
-                  <span class="lane-acc-name clamp1">${lane.name}</span>
-                  <span class="lane-acc-chips tabular">
-                    ${
-                      lane.counts.needsYou > 0
-                        ? html`<span class="lchip needs">${strings.swimlanes.compactNeeds(lane.counts.needsYou)}</span>`
-                        : null
-                    }
-                    ${
-                      activeCount > 0
-                        ? html`<span class="lchip active">${strings.swimlanes.compactActive(activeCount)}</span>`
-                        : null
-                    }
-                    ${
-                      showDone && doneWindowDays > 0 && lane.counts.done > 0
-                        ? html`<span class="lchip done">${strings.swimlanes.compactDone(lane.counts.done)}</span>`
-                        : null
-                    }
-                    ${lane.counts.total === 0 ? html`<span class="muted">0</span>` : null}
-                  </span>
-                </button>
-                ${
-                  !collapsed
-                    ? flatItems.length
-                      ? html`<ul class="rows lane-acc-rows" aria-label=${lane.name}>
-                          ${flatItems.map((item) => {
-                            const key = itemKey(item)
-                            return html`<${Row}
-                              key=${key}
-                              item=${item}
-                              room=${board.groups.find((entry) => entry.id === item.groupId)?.name ?? null}
-                              avatar=${board.avatars[item.bot] ?? null}
-                              now=${displayNow}
-                              showBot=${view.bot === null}
-                              showStatusDot=${true}
-                              expanded=${rowActions.expanded === key}
-                              detail=${rowActions.details[key]}
-                              openNote=${rowActions.openNote?.key === key ? rowActions.openNote.text : null}
-                              folds=${rowActions.foldsOpen?.key === key ? rowActions.foldsOpen : null}
-                              snoozedHere=${board.snoozedHere.includes(item.number)}
-                              fresh=${rowActions.fresh(item)}
-                              quick=${rowActions.quick(item)}
-                              answers=${rowActions.answers(item)}
-                              selected=${rowActions.selected === key}
-                              onToggle=${() => rowActions.onToggle(item)}
-                              onOpenChat=${() => rowActions.onOpenChat(item)}
-                              onSnooze=${(until: number | null) => rowActions.onSnooze(item, until)}
-                              onQuick=${() => rowActions.onQuick(item)}
-                              onAnswer=${(answers: Answer[]) => rowActions.onQuick(item, answers)}
-                              onUndo=${() => rowActions.onUndo(item)}
-                              onSendNow=${() => rowActions.onSendNow(item)}
-                            />`
-                          })}
-                        </ul>`
-                      : html`<p class="lane-acc-empty muted">${strings.columnEmpty}</p>`
-                    : null
-                }
-              </section>`
-            })
-      }
-      ${renderSnoozedShelf(swimlanesView.snoozed)} ${renderHiddenPmoToggle()}
-    </div>`
+  const doneShown = showDone && doneWindowDays > 0
+  const byStatus = isWide && wideLayout === 'columns'
+  const boardStatuses = Object.fromEntries(
+    ALL_STATUSES.map((status) => [status, kanban.columns.find((column) => column.status === status)?.items ?? []])
+  ) as Record<ItemStatus, BotItem[]>
+  const unfolded = byStatus
+    ? [boardStatuses]
+    : swimlanesView.lanes.filter((lane) => !collapsedLanes[lane.id]).map((lane) => lane.byStatus)
+  const layout = boardLayout(
+    size.width,
+    size.height,
+    unfolded.map((items) => STATUSES.map((status) => items[status].length))
+  )
+  const statusCount = (status: ItemStatus, items: BotItem[], bots?: string[]): StatusCount => ({
+    status,
+    label: status === 'done' ? t().doneWindow(doneWindowDays) : t().status[status],
+    count: status === 'done' ? doneCount(items, bots) : items.length
+  })
 
-  const renderWideLanesBoard = () =>
-    html`<div class="wide-lanes-wrap">
-      <div class="wide-subbar">
-        <div class="view-tabs" role="group" aria-label=${strings.views.wideLayoutLabel}>
-          <button
-            class=${`view-tab${wideLayout === 'columns' ? ' active' : ''}`}
-            aria-pressed=${wideLayout === 'columns'}
-            onClick=${() => changeWideLayout('columns')}
-          >
-            ${strings.views.kanban}
-          </button>
-          <button
-            class=${`view-tab${wideLayout === 'matrix' ? ' active' : ''}`}
-            aria-pressed=${wideLayout === 'matrix'}
-            onClick=${() => changeWideLayout('matrix')}
-          >
-            ${strings.views.swimlanes}
-          </button>
-        </div>
-        ${
-          wideLayout === 'matrix' && swimlanesView.mode === 'auto'
-            ? html`<button class="link" onClick=${() => setModalOpen(true)}>${strings.swimlanes.configure}</button>`
-            : null
-        }
-      </div>
-
-      ${
-        wideLayout === 'columns'
-          ? html`<div class="kanban-board">
-                ${kanban.columns.map(
-                  (col) =>
-                    html`<section class=${`kcol kcol-${col.status}`} key=${col.status}>
-                      <header class="kcol-head">
-                        <${StatusRing} status=${col.status} />
-                        <span class="kcol-title">${col.label}</span>
-                        <span class="kcol-count tabular">
-                          ${col.status === 'done' && doneLoading && doneState === null ? '…' : col.items.length}
-                        </span>
-                      </header>
-                      ${
-                        col.items.length
-                          ? html`<ul class="kcol-cards" aria-label=${col.label}>
-                              ${col.items.map((item) => renderCard(item, true))}
-                            </ul>`
-                          : col.status === 'done' && doneLoading
-                            ? html`<p class="kcol-empty loading-pill muted" role="status">
-                                <span class="sync-dot"></span>${strings.loadingDone}
-                              </p>`
-                            : html`<p class="kcol-empty muted">${strings.columnEmpty}</p>`
-                      }
-                    </section>`
-                )}
-              </div>
-              ${renderSnoozedShelf(kanban.snoozed)}`
-          : html`<div class="swimlanes-wrap">
-              ${
-                swimlanesView.lanes.length === 0
-                  ? html`<div class="empty">
-                      <strong>${strings.noneFiltered}</strong>
-                      <span class="muted">${strings.pickOther}</span>
-                    </div>`
-                  : swimlanesView.lanes.map((lane) => {
-                      const collapsed = Boolean(collapsedLanes[lane.id])
-                      const activeStatuses = swimlanesView.statuses.filter(
-                        (st: ItemStatus) => lane.byStatus[st].length > 0 || st === 'needs_you' || st === 'in_progress'
-                      )
-                      return html`<section class=${`swimlane lane-c-${lane.color}`} key=${lane.id}>
-                        <button
-                          class="swimlane-head"
-                          aria-expanded=${!collapsed}
-                          onClick=${() => setCollapsedLanes((all) => ({ ...all, [lane.id]: !collapsed }))}
-                        >
-                          <span class="swimlane-accent"></span>
-                          <span class="chevron"><${Icon} name="chevron" size=${12} /></span>
-                          <span class="swimlane-name">${lane.name}</span>
-                          <span class="swimlane-counts">
-                            ${
-                              lane.counts.needsYou
-                                ? html`<span class="sbadge needs tabular"
-                                    >${strings.swimlanes.needsBadge(lane.counts.needsYou)}</span
-                                  >`
-                                : null
-                            }
-                            ${
-                              lane.counts.inProgress
-                                ? html`<span class="sbadge active tabular"
-                                    >${strings.swimlanes.activeBadge(lane.counts.inProgress)}</span
-                                  >`
-                                : null
-                            }
-                            ${
-                              lane.counts.waiting
-                                ? html`<span class="sbadge waiting tabular"
-                                    >${strings.swimlanes.waitingBadge(lane.counts.waiting)}</span
-                                  >`
-                                : null
-                            }
-                            ${
-                              showDone && doneWindowDays > 0 && lane.counts.done
-                                ? html`<span class="sbadge done tabular"
-                                    >${strings.swimlanes.doneBadge(lane.counts.done)}</span
-                                  >`
-                                : null
-                            }
-                            <span class="muted tabular sbadge-total"
-                              >${strings.swimlanes.laneItems(lane.counts.total)}</span
-                            >
-                          </span>
-                        </button>
-                        ${
-                          !collapsed
-                            ? html`<div class="swimlane-grid">
-                                ${activeStatuses.map((status) => {
-                                  const colItems = lane.byStatus[status]
-                                  const colLabel =
-                                    status === 'done' ? t().doneWindow(doneWindowDays) : t().status[status]
-                                  return html`<div class=${`lane-col kcol-${status}`} key=${status}>
-                                    <div class="lane-col-head">
-                                      <${StatusRing} status=${status} />
-                                      <span class="lane-col-title">${colLabel}</span>
-                                      <span class="muted tabular">${colItems.length}</span>
-                                    </div>
-                                    ${
-                                      colItems.length
-                                        ? html`<ul class="kcol-cards" aria-label=${`${lane.name} · ${colLabel}`}>
-                                            ${colItems.map((item) => renderCard(item, false))}
-                                          </ul>`
-                                        : status === 'done' && doneLoading
-                                          ? html`<p class="kcol-empty loading-pill muted" role="status">
-                                              <span class="sync-dot"></span>${strings.loadingDone}
-                                            </p>`
-                                          : html`<p class="kcol-empty muted">${strings.columnEmpty}</p>`
-                                    }
-                                  </div>`
-                                })}
-                              </div>`
-                            : null
-                        }
-                      </section>`
-                    })
-              }
-              ${renderSnoozedShelf(swimlanesView.snoozed)}
-            </div>`
-      }
-      ${renderHiddenPmoToggle()}
-    </div>`
-
-  return html`<main ref=${mainRef} class=${isWide ? 'wide-main is-wide' : 'is-narrow'}>
-    ${topBar}
-    ${
-      panorama
-        ? null
-        : html`<${HealthStrip}
-            health=${board.health}
-            healthLoading=${healthLoading}
-            now=${displayNow}
-            doneCount=${doneTotal}
-            doneWindowDays=${doneWindowDays}
-            doneLoading=${doneLoading}
-            doneLoaded=${doneState !== null}
-            showDone=${showDone}
-            showFilterControl=${!isWide && activeTab !== 'pmo'}
-            filterOpen=${filterOpen}
-            filterActive=${filterActive}
-            refreshing=${isRefreshing}
-            onToggleDone=${toggleShowDone}
-            onToggleFilter=${() => setFilterOpen(!filterOpen)}
-            onOpenWorkspace=${openWorkspace}
-          />`
+  /** Recent Done, newest first: as many as the window has room for, the rest one click away. */
+  const recentDone = (id: string, items: BotItem[]) => {
+    const picked = items.findIndex((item) => [expanded, selected].includes(itemKey(item))) + 1
+    const cap = Math.max(layout.doneCap, picked)
+    const all = Boolean(allDone[id])
+    return {
+      rows: all ? items : items.slice(0, cap),
+      more:
+        items.length > cap
+          ? html`<button class="more" aria-expanded=${all} onClick=${() => setAllDone({ ...allDone, [id]: !all })}>
+              ${all ? strings.showLess : moreLabel(items.length - cap)}
+            </button>`
+          : null
     }
+  }
+
+  /** The statuses of the whole board or of one lane. All fit the width: an empty one takes only its heading. */
+  const renderStatuses = (items: Record<ItemStatus, BotItem[]>, lane?: SwimlaneBucket) => {
+    const filled = STATUSES.filter((status) => items[status].length > 0)
+    const done = recentDone(lane?.id ?? '', items.done)
+    const beside = doneShown && layout.doneBeside && filled.length > 0
+    const columns: ItemStatus[] = layout.columns === 4 && filled.length ? [...STATUSES] : [...filled]
+    const track = (status: ItemStatus) => {
+      if (!items[status].length) return 'auto'
+      // an open card gets the room to be read and answered in
+      return `minmax(0,${items[status].some((item) => itemKey(item) === expanded) ? 2 : 1}fr)`
+    }
+    const tracks =
+      layout.columns === 4
+        ? [...columns, ...(beside ? (['done'] as const) : [])].map(track).join(' ')
+        : `repeat(${Math.min(2, columns.length)},minmax(0,1fr))`
+    const heading = (status: ItemStatus) => {
+      const { label, count } = statusCount(status, items[status], lane?.bots)
+      return html`<header class="kcol-head">
+        <${StatusRing} status=${status} />
+        <span class="kcol-title">${label}</span>
+        <span class="kcol-count tabular">${count}</span>
+      </header>`
+    }
+    const listLabel = (status: ItemStatus) => [lane?.name, statusCount(status, []).label].filter(Boolean).join(' · ')
+    return html`<div class="status-grid" style=${`grid-template-columns:${tracks || 'minmax(0,1fr)'}`}>
+      ${columns.map(
+        (status, at) =>
+          html`<section
+            class=${`kcol kcol-${status}${layout.columns === 2 && at % 2 === 0 && at === columns.length - 1 ? ' whole' : ''}`}
+            key=${status}
+          >
+            ${heading(status)}
+            ${
+              items[status].length
+                ? html`<ul class="kcol-cards" aria-label=${listLabel(status)}>
+                    ${items[status].map((item) => renderCard(item, !lane))}
+                  </ul>`
+                : null
+            }
+          </section>`
+      )}
+      ${
+        doneShown && (beside || items.done.length || doneLoading)
+          ? html`<section class=${`kcol kcol-done${beside ? '' : ' whole'}`} key="done">
+              ${heading('done')}
+              ${
+                items.done.length
+                  ? html`<ul
+                      class="rows done-rows"
+                      style=${`--across:${layout.doneAcross}`}
+                      aria-label=${listLabel('done')}
+                    >
+                      ${done.rows.map((item) => renderRow(item, false, lane ? null : laneTagFor(item)))}
+                    </ul>`
+                  : doneLoading
+                    ? html`<p class="kcol-empty loading-pill muted" role="status">
+                        <span class="sync-dot"></span>${strings.loadingDone}
+                      </p>`
+                    : null
+              }
+              ${done.more}
+            </section>`
+          : null
+      }
+    </div>`
+  }
+
+  const layoutSwitch = () =>
+    html`<div class="layout-switch">
+      ${
+        wideLayout === 'matrix' && swimlanesView.mode === 'auto'
+          ? html`<button class="link" onClick=${() => setModalOpen(true)}>${strings.swimlanes.configure}</button>`
+          : null
+      }
+      <div class="view-tabs" role="group" aria-label=${strings.views.wideLayoutLabel}>
+        <button
+          class=${`view-tab${wideLayout === 'columns' ? ' active' : ''}`}
+          aria-pressed=${wideLayout === 'columns'}
+          onClick=${() => changeWideLayout('columns')}
+        >
+          ${strings.views.kanban}
+        </button>
+        <button
+          class=${`view-tab${wideLayout === 'matrix' ? ' active' : ''}`}
+          aria-pressed=${wideLayout === 'matrix'}
+          onClick=${() => changeWideLayout('matrix')}
+        >
+          ${strings.views.swimlanes}
+        </button>
+      </div>
+    </div>`
+
+  const shownStatuses = ALL_STATUSES.filter((status) => status !== 'done' || doneShown)
+
+  const renderLane = (lane: SwimlaneBucket) => {
+    const collapsed = Boolean(collapsedLanes[lane.id])
+    const done = recentDone(lane.id, lane.byStatus.done)
+    return html`<section class=${`lane lane-c-${lane.color}`} key=${lane.id}>
+      <button
+        class="lane-head"
+        aria-expanded=${!collapsed}
+        onClick=${() => setCollapsedLanes((all) => ({ ...all, [lane.id]: !collapsed }))}
+      >
+        <span class="lane-dot" aria-hidden="true"></span>
+        <span class="chevron"><${Icon} name="chevron" size=${12} /></span>
+        <span class="lane-name clamp1" title=${lane.name}>${lane.name}</span>
+        <${StatusCounts}
+          counts=${shownStatuses.map((status) => statusCount(status, lane.byStatus[status], lane.bots))}
+        />
+      </button>
+      ${
+        collapsed
+          ? null
+          : !lane.counts.total
+            ? html`<p class="lane-empty muted">${strings.columnEmpty}</p>`
+            : isWide
+              ? renderStatuses(lane.byStatus, lane)
+              : html`<ul class="rows lane-rows" aria-label=${lane.name}>
+                    ${[...laneFlatItems(lane, false), ...done.rows].map((item) => renderRow(item, true))}
+                  </ul>
+                  ${done.more}`
+      }
+    </section>`
+  }
+
+  const renderLanes = () =>
+    html`<div class="lanes-wrap">
+      ${
+        // the column headings already say it all when the four stand side by side
+        byStatus && layout.columns === 4 && STATUSES.some((status) => boardStatuses[status].length)
+          ? null
+          : html`<${StatusCounts}
+              words=${true}
+              counts=${shownStatuses.map((status) => statusCount(status, boardStatuses[status]))}
+            />`
+      }
+      ${
+        shownStatuses.every((status) => !boardStatuses[status].length) && !doneLoading && !swimlanesView.lanes.length
+          ? renderEmpty()
+          : byStatus
+            ? renderStatuses(boardStatuses)
+            : swimlanesView.lanes.map(renderLane)
+      }
+      ${renderSnoozedShelf()} ${renderHiddenPmoToggle()}
+    </div>`
+
+  return html`<main ref=${mainRef} class=${isWide ? 'is-wide' : 'is-narrow'}>
+    <div class="head">
+      ${topBar}
+      ${
+        panorama
+          ? null
+          : html`<${HealthStrip}
+              health=${board.health}
+              healthLoading=${healthLoading}
+              now=${displayNow}
+              doneCount=${doneCount(board.doneItems ?? [], doneState?.truncated)}
+              doneWindowDays=${doneWindowDays}
+              doneLoading=${doneLoading}
+              doneLoaded=${doneState !== null}
+              showDone=${showDone}
+              showFilterControl=${!isWide && activeTab !== 'pmo'}
+              filterOpen=${filterOpen}
+              filterActive=${filterActive}
+              refreshing=${isRefreshing}
+              onToggleDone=${toggleShowDone}
+              onToggleFilter=${() => setFilterOpen(!filterOpen)}
+              onOpenWorkspace=${openWorkspace}
+            />`
+      }
+    </div>
     ${
       !panorama && isWide && activeTab !== 'pmo'
         ? html`<${PmoWideBar}
@@ -2780,6 +2791,7 @@ export function App({
                   />`
                 : null
             }
+            ${isWide && activeTab === 'lanes' ? layoutSwitch() : null}
           </div>`
         : null
     }
@@ -2822,7 +2834,7 @@ export function App({
     ${error ? html`<div class="notice danger" role="alert"><strong>${strings.refreshFailed}</strong>${error}</div>` : null}
     ${
       panorama
-        ? html`<${OverviewView} compact=${surface === 'panel'} refresh=${overviewRefresh} now=${displayNow}>
+        ? html`<${OverviewView} compact=${!isWide} refresh=${overviewRefresh} now=${displayNow}>
           ${renderDecisions()}
         </${OverviewView}>`
         : activeTab === 'pmo'
@@ -2843,10 +2855,7 @@ export function App({
             ? html`<div class="inbox-wrap">
                 ${
                   view.empty
-                    ? html`<div class="empty">
-                        <strong>${view.empty === 'filtered' ? strings.noneFiltered : strings.nothing}</strong>
-                        <span class="muted">${view.empty === 'filtered' ? strings.pickOther : strings.carryOn}</span>
-                      </div>`
+                    ? renderEmpty()
                     : view.groups.map(
                         (group) =>
                           html`<${Group}
@@ -2856,16 +2865,14 @@ export function App({
                             now=${displayNow}
                             showBot=${view.bot === null}
                             actions=${rowActions}
-                            onToggle=${() => setOpen((list) => toggle(list, group.status))}
+                            onToggle=${() => setFolds((all) => ({ ...all, [group.status]: !group.open }))}
                             onMore=${() => setUncapped((list) => toggle(list, group.status))}
                           />`
                       )
                 }
                 ${renderHiddenPmoToggle()}
               </div>`
-            : isWide
-              ? renderWideLanesBoard()
-              : renderNarrowLanesAccordion()
+            : renderLanes()
     }
     ${
       modalOpen

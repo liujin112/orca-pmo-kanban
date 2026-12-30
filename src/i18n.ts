@@ -318,7 +318,6 @@ const en = {
       hideHiddenPmo: 'Hide'
     },
     columnEmpty: 'No items',
-    completedAt: (when: string) => `Done ${when}`,
     answerFailedHint: 'Could not deliver answer via Orca CLI. Retry or answer in chat:',
     health: {
       stripLabel: 'Workspace health',
@@ -369,15 +368,7 @@ const en = {
       save: 'Save',
       close: 'Close',
       invalidSetting: (reason: string) => `Invalid swimlanesJson setting: ${reason}`,
-      colorLabel: 'Lane color',
-      laneItems: (count: number) => plural(count, '1 item', `${count} items`),
-      needsBadge: (count: number) => `${count} needs you`,
-      activeBadge: (count: number) => `${count} active`,
-      waitingBadge: (count: number) => `${count} waiting`,
-      doneBadge: (count: number) => `${count} done`,
-      compactNeeds: (count: number) => `${count} needs`,
-      compactActive: (count: number) => `${count} active`,
-      compactDone: (count: number) => `${count} 7d`
+      colorLabel: 'Lane color'
     },
     pmo: {
       defaultTitle: 'PMO Briefing',
@@ -702,7 +693,6 @@ const zh: Strings = {
       hideHiddenPmo: '隐藏'
     },
     columnEmpty: '暂无事项',
-    completedAt: (when) => `完成于 ${when}`,
     answerFailedHint: '未能通过 Orca CLI 发送回复，请重试或前往对话回复：',
     health: {
       stripLabel: '工作区健康状态',
@@ -752,15 +742,7 @@ const zh: Strings = {
       save: '保存',
       close: '关闭',
       invalidSetting: (reason) => `swimlanesJson 设置无效：${reason}`,
-      colorLabel: '泳道颜色',
-      laneItems: (count) => `${count} 项`,
-      needsBadge: (count) => `${count} 待处理`,
-      activeBadge: (count) => `${count} 进行中`,
-      waitingBadge: (count) => `${count} 等待中`,
-      doneBadge: (count) => `${count} 已完成`,
-      compactNeeds: (count) => `${count}待`,
-      compactActive: (count) => `${count}进`,
-      compactDone: (count) => `${count}完`
+      colorLabel: '泳道颜色'
     },
     pmo: {
       defaultTitle: 'PMO 简报',
@@ -1029,7 +1011,6 @@ const fr: Strings = {
       swimlanes: 'Matrice'
     },
     columnEmpty: 'Aucune carte',
-    completedAt: (when) => `Terminée ${when}`,
     health: {
       ...en.panel.health,
       loading: 'Vérification…'
@@ -1243,7 +1224,6 @@ const ko: Strings = {
       swimlanes: '매트릭스'
     },
     columnEmpty: '항목 없음',
-    completedAt: (when) => `${when} 완료`,
     health: {
       ...en.panel.health,
       loading: '확인 중…'

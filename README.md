@@ -2,7 +2,7 @@
 
 A multi-bot PMO Kanban & Proposals plugin for [Orca](https://orca.dev), built on top of [`ablause/orca-bot-inbox`](https://github.com/ablause/orca-bot-inbox) (MIT License).
 
-Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a compact tab bar, a micro health pill, vertical collapsible swimlane accordions, and a dedicated **PMO Proposals** tab — and automatically expands into a full multi-column Kanban & Swimlane Matrix in wide containers (`>= 680 px` or a `.pmoboard` custom editor tab).
+Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a compact tab bar, a micro health pill, vertical collapsible swimlane accordions, and a dedicated **PMO Proposals** tab — and automatically expands into a full multi-column Kanban & Swimlane Matrix once its frame is 680 px wide, as in a `.pmoboard` tab or on a portrait monitor.
 
 ![PMO Kanban board organizing multi-bot items across status columns and workstream swimlanes](assets/cover.png)
 
@@ -10,16 +10,17 @@ Designed **narrow-sidebar-first** for Orca's right sidebar (300–380 px) with a
 
 - **Narrow-Sidebar-First Layout + Wide `.pmoboard` Expansion**:
   - **Four tabs** with live counts and controls that wrap in narrow panels.
-    - **`Inbox` / `待办`**: fast Needs-you-first triage list (deadlines first, then oldest) with 2-line rows, inline multi-question replies, snooze, and linked PR chips.
+    - **`Inbox` / `待办`**: fast Needs-you-first triage list (deadlines first, then oldest) with rows that say why an item waits, inline multi-question replies, snooze, and linked PR chips. From 680 px it reads in two columns with every status open.
     - **`Lanes` / `泳道`**:
-      - In the narrow sidebar (`< 680 px`): **vertical collapsible swimlane accordion** (`[color dot] Lane Name` + `N needs · M active · K 7d`) with zero cramped horizontal column scrolling.
-      - In wide views (`>= 680 px` or `.pmoboard` custom editor tab): automatically expands into full **Status Columns** (`Needs you` | `In progress` | `Waiting` | `Planned` | optional `Done (7d)`) with a clean toggle to **Swimlane × Status Matrix**.
+      - In the narrow sidebar (`< 680 px`): **vertical collapsible swimlane accordion** (`[color dot] Lane Name` + how many items stand in each status) with zero cramped horizontal column scrolling.
+      - From 680 px, in the sidebar or a `.pmoboard` custom editor tab: automatically expands into full **Status Columns** (`Needs you` | `In progress` | `Waiting` | `Planned` | optional `Done (7d)`) with a clean toggle to **Swimlane × Status Matrix**. The columns always fit the frame, two side by side below 900 px and four from there.
+      - Recent Done goes under the open columns, several items across, and takes the height they leave, so a tall window fills with history. A single board in a landscape window keeps it as a fifth column from 1280 px. **Show more** unfolds the rest. A count such as `30+` means more was finished than is listed.
     - **`PMO` / `提案`**: 3-part executive PMO briefing (**In Progress** mainline status, **Next Steps & Watchlist** dismissible follow-ups, and optional **Dispatchable Tasks** with 4-second undo countdown, immediate **Send now**, **Dismiss / Restore**, prompt preview, and **Open Bot Chat**).
-    - **`Work overview` / `工作全景`** shows a compact list in the sidebar and a collapsible tree in a wide board. Select `overview` as the plugin's default view or save that tab in a `.pmoboard` file.
-  - **Micro Health Pill (~24 px)**: single-line live status (`2 active · 1 idle WT` / `在跑 2 · 闲置WT 1`) with click-to-expand worker & idle-worktree drawer, compact `7d` Done toggle, and collapsible bot/search filter strip.
+    - **`Work overview` / `工作全景`** shows a compact list in a narrow frame and a collapsible tree in a wide one. Select `overview` as the plugin's default view or save that tab in a `.pmoboard` file.
+  - **Micro Health Pill (~24 px)**: single-line live status (`2 active · 1 idle WT` / `在跑 2 · 闲置WT 1`) with click-to-expand worker & idle-worktree drawer, compact `7d` Done toggle, and collapsible bot/search filter strip. Bots that need you come first, then bots with an agent running now, marked by a green dot.
   - **One-Click Wide Board & Detachable Window**: click the expand icon in the top bar (or **`+` → PMO Kanban Board**) to open a full-width `.pmoboard` custom editor tab alongside a collapsible PMO proposals bar — and drag the `.pmoboard` tab into a standalone Orca window whenever you want a dedicated board view.
 - **Orca `>=1.4.300` Sidebar & Rail Integration**:
-  - **Instant-Return Kept Panel (`whenHidden: "keep"`)**: preserves scroll position, expanded cards, and unsent drafts across sidebar switches. The board receives worker pushes. The overview also refreshes while visible.
+  - **Instant-Return Kept Panel (`whenHidden: "keep"`)**: preserves scroll position, expanded cards, and unsent drafts across sidebar switches. The board receives worker pushes and, while on screen, also asks once a minute. The overview also refreshes while visible.
   - **Left-Aligned Status Bar Badge (`alignment: "left"`)**: sits cleanly at the bottom-left beneath Orca's left App rail with a live Needs-you counter.
   - **Optional Left-Rail `Tasks` Shortcut Bridge (`replaces: "view.tasks"`)**: clicking **Tasks** in the left rail (or running its shortcut) opens PMO Kanban directly; toggle **Settings → Plugins → PMO Kanban → Open PMO Kanban from Tasks** (`interceptTasksView`, on by default) off at any time to pass straight through to Orca's built-in Tasks view.
 - **Universal PMO Proposals Protocol (`PmoFeed` v1)**:
@@ -193,10 +194,11 @@ Allowed palette colors: `blue`, `emerald`, `violet`, `amber`, `rose`, `cyan`, `s
    - 点 Bot 折叠分组。点任务打开工作区，点右侧箭头看详情。无法核实工作区时，页面会提示你检查连接。
    - 勾选 **只看活跃** 后，**等你决定** 仍会显示。答复后有 4 秒可以撤销。
    - 有 Ark Quota 时，页面会显示今天的用量。Bot 合计已包括它的 Worker。续跑后看「该 Worker 今日合计，含续跑」。这笔数只在当前 Worker 下显示一次。无法确认是同一位 Worker 时，只保留能核实的 Bot 合计。没有数据就显示短横线，费用估算和部分统计会另加说明。
-   - **侧栏保活（`whenHidden: "keep"`）**：切换侧栏标签页时保留滚动位置、展开卡片与草稿，工作全景只在可见时每 30 秒刷新一次。
+   - **侧栏保活（`whenHidden: "keep"`）**：切换侧栏标签页时保留滚动位置、展开卡片与草稿。看板显示在屏幕上时每分钟主动更新一次，工作全景只在可见时每 30 秒刷新一次。
    - **左下角状态栏 & 左侧 `Tasks` 快捷入口**：`PMO` 计数徽章位于状态栏左下角（`alignment: "left"`），点击左侧栏 **Tasks** 即可直达 PMO 看板（可在插件设置中关闭 `interceptTasksView` 恢复 Orca 原生 Tasks 视图）。
-   - **微健康状态胶囊**：单行显示 `在跑 N · 闲置WT M`，点击展开运行中 Agent 与空闲工作树列表；同行一键开关 `7天完成` 与筛选栏。
-   - **泳道折叠视图**：在右侧窄栏自动切换为垂直可折叠泳道手风琴，无横向挤压；在宽屏 `.pmoboard` 标签页自动切换为完整 **状态列** / **泳道矩阵** 看板。
+   - **微健康状态胶囊**：单行显示 `在跑 N · 闲置WT M`，点击展开运行中 Agent 与空闲工作树列表；同行一键开关 `7天完成` 与筛选栏。筛选栏里等你处理的 Bot 排最前，其次是正在运行的 Bot（带绿点）。
+   - **泳道视图跟随实际宽度**：窄于 680 px 时是垂直可折叠泳道手风琴，每条泳道写明各状态的数量；达到 680 px（侧栏或 `.pmoboard` 标签页，包括独立竖屏）时自动切换为完整 **状态列** / **泳道矩阵** 看板，各列始终放得下，无需横向拖动。
+   - **近期完成**：排在未完成事项下方，按剩余高度多列铺开，点「展开其余 N 项」看全部；宽度达到 1280 px 的横屏单板放在最右一列。数量写成 `30+` 表示完成的比列出的多。
 3. **PMO 任务提案协议**：
    - 零配置跨主机：任意机器人创建标题以 `[PMO]` 开头的事项，并在评论或描述中附上 ` ```pmo-proposals ` JSON 代码块即可自动发现（跨配对远程服务器无需 SSH）。
    - 支持本地文件：也可在插件设置中配置 `pmoFeedPath`（如 `~/.orca/pmo-board.json`）。

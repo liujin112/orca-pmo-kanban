@@ -1,7 +1,17 @@
 import { assert, test } from 'orca/testing'
 import type { Board, LinkedPr } from '../protocol'
 import { DAY, NOW, inLanguage, item } from '../test-fixtures'
-import { buildView, DEFAULT_OPEN, moreLabel, NEEDS_YOU_CAP, prSummary, ROW_CAP, snoozeChoices } from './view'
+import {
+  boardLayout,
+  buildView,
+  DEFAULT_OPEN,
+  listRoom,
+  moreLabel,
+  NEEDS_YOU_CAP,
+  prSummary,
+  ROW_CAP,
+  snoozeChoices
+} from './view'
 
 const board = (items: Board['items'], avatars: Board['avatars'] = {}, groups: Board['groups'] = []): Board => ({
   loadedAt: NOW,
@@ -44,6 +54,77 @@ test('the bot strip puts who waits on you first, with its mascot', () => {
       ['Bot Father', 0, 2, false]
     ]
   )
+})
+
+test('a bot at work comes before an idle one, even with no item of its own on the board', () => {
+  const worker = (bot: string | null, id: string) => ({
+    id,
+    worktreeId: id,
+    repo: 'demo',
+    branch: null,
+    name: id,
+    agent: null,
+    bot,
+    task: null,
+    host: null,
+    startedAt: null
+  })
+  const workers = [
+    worker('Night Shift', 'w1'),
+    worker('Bot Father', 'w2'),
+    worker('Bot Father', 'w3'),
+    worker(null, 'w4')
+  ]
+  const health = {
+    activeWorkers: workers.length,
+    idleWorktrees: 0,
+    needsYouCount: 0,
+    workers,
+    idleList: [],
+    loadedAt: NOW,
+    error: null
+  }
+  assert.deepEqual(
+    buildView({ ...sample, health }, chosen).bots.map((bot) => [bot.name, bot.needsYou, bot.open, bot.running]),
+    [
+      ['Release Manager', 2, 2, 0],
+      ['DevEx Engineer', 1, 1, 0],
+      ['Bot Father', 0, 2, 2],
+      ['Night Shift', 0, 0, 1]
+    ]
+  )
+})
+
+test('a board fits its window: open statuses in its width, Done in the height they leave, lanes kept near', () => {
+  const lane = [1, 1, 1, 1]
+  // a portrait monitor at 2x: four open columns, Done three across underneath
+  assert.deepEqual(boardLayout(1067, 1815, [lane, lane]), {
+    columns: 4,
+    doneBeside: false,
+    doneAcross: 3,
+    doneCap: 30
+  })
+  // more to read above, or more lanes, leaves less of it, down to two rows a lane
+  assert.equal(boardLayout(1067, 1815, [lane, [6, 1, 1, 0]]).doneCap, 12)
+  assert.equal(boardLayout(1067, 1815, [lane, lane, lane, lane, lane]).doneCap, 6)
+  // a single board in a landscape window keeps Done beside; lanes, or a portrait window that wide, do not
+  assert.deepEqual(boardLayout(1440, 900, [lane]), { columns: 4, doneBeside: true, doneAcross: 1, doneCap: 7 })
+  assert.deepEqual(boardLayout(1440, 900, [lane, lane]), { columns: 4, doneBeside: false, doneAcross: 4, doneCap: 8 })
+  assert.equal(boardLayout(1440, 2560, [lane]).doneBeside, false)
+  // half a screen takes them two by two, a sidebar one by one
+  assert.deepEqual(boardLayout(768, 1024, [lane]), { columns: 2, doneBeside: false, doneAcross: 2, doneCap: 14 })
+  assert.deepEqual(boardLayout(320, 900, [lane, lane]), { columns: 1, doneBeside: false, doneAcross: 1, doneCap: 3 })
+  // nothing unfolded, nothing to divide by
+  assert.equal(boardLayout(1067, 1815, []).doneCap, 93)
+})
+
+test('a wide window lists more rows before the rest is folded, never fewer', () => {
+  const planned = board(Array.from({ length: 30 }, (_, at) => item({ number: at + 1, status: 'planned' })))
+  const rows = (open: number) => buildView(planned, { ...chosen, roomFor: { open, done: 0 } }).groups[0]!.rows.length
+  assert.deepEqual([rows(0), rows(3), rows(20)], [ROW_CAP, ROW_CAP, 20])
+  // on a laptop Done stays about a screen long, on a portrait monitor it takes the height the open groups leave
+  assert.deepEqual(listRoom(1440, 900), { open: 9, done: 36 })
+  assert.deepEqual(listRoom(1080, 1890), { open: 18, done: 81 })
 })
 
 test('groups come in order, waiting folded, and a long group shows six rows then the rest', () => {

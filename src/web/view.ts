@@ -32,6 +32,52 @@ export const ROW_CAP = 6
 export const NEEDS_YOU_CAP = 10
 export const DEFAULT_OPEN: GroupKey[] = ['needs_you', 'in_progress']
 
+/** From this width on, whatever surface holds the board, statuses stand side by side; below it, one list. */
+export const WIDE_PX = 680
+/** A board grows no wider than this; a larger frame leaves margins. */
+export const MAX_PX = 1800
+/** What a finished item needs to be read on one line; Done takes as many columns as fit. */
+const DONE_COLUMN_PX = 310
+// typical heights, to judge how much of the window the open items leave; the header's counts the space at the bottom
+const HEADER_PX = 280
+const LANE_PX = 110
+const CARD_PX = 130
+const ROW_PX = 48
+
+/**
+ * How a board spends its window. Open statuses never need more than its width: one list, two columns
+ * or four. Recent Done goes under them, several rows across, and gets the height they leave, split
+ * between the lanes; a single board in a landscape window has the width to keep it beside them.
+ * `lanes`: for each unfolded lane, how many items each open status holds.
+ */
+export function boardLayout(
+  width: number,
+  height: number,
+  lanes: number[][]
+): { columns: 1 | 2 | 4; doneBeside: boolean; doneAcross: number; doneCap: number } {
+  const columns = width >= 900 ? 4 : width >= WIDE_PX ? 2 : 1
+  const doneBeside = lanes.length === 1 && width >= 1280 && width > height
+  const doneAcross = doneBeside || columns === 1 ? 1 : Math.floor(width / DONE_COLUMN_PX)
+  const above = lanes.map((counts) => {
+    const total = counts.reduce((sum, count) => sum + count, 0)
+    const deep = columns === 4 ? Math.max(0, ...counts) : Math.ceil(total / columns)
+    return LANE_PX + (doneBeside ? 0 : deep * (columns === 1 ? ROW_PX : CARD_PX))
+  })
+  const left = above.reduce((rest, used) => rest - used, height - HEADER_PX)
+  // in a column of its own a title takes two lines
+  const rowPx = doneBeside ? ROW_PX + 16 : ROW_PX
+  const rows = Math.max(columns === 1 ? 3 : 2, Math.floor(left / Math.max(1, lanes.length) / rowPx))
+  return { columns, doneBeside, doneAcross, doneCap: rows * doneAcross }
+}
+
+/** Rows a wide window's list has room for: in each open group, and in Done, several across under them all. */
+export function listRoom(width: number, height: number): { open: number; done: number } {
+  const open = Math.floor(height / 100)
+  // the bars and a few open items take about 560px of a tall window, Done gets the rest
+  const rows = Math.max(open, Math.floor((height - 560) / ROW_PX))
+  return { open, done: rows * Math.floor(width / DONE_COLUMN_PX) }
+}
+
 /** A status group, or the items set aside until a later day, whatever their status. */
 export type GroupKey = ItemStatus | 'snoozed'
 
@@ -42,6 +88,8 @@ export type Choices = {
   group: string | null
   open: GroupKey[]
   uncapped: GroupKey[]
+  /** Rows a wide window has room for in a group, when more than the usual caps. */
+  roomFor?: { open: number; done: number }
   includeDone?: boolean
   /** Optional free-text search query (matches title, bot, question, waitsOn, or item number). */
   query?: string
@@ -90,7 +138,14 @@ export function laneFlatItems(bucket: SwimlaneBucket, includeDone: boolean): Bot
   return statuses.flatMap((status) => bucket.byStatus[status])
 }
 
-export type BotChip = { name: string; avatar: string | null; needsYou: number; open: number }
+export type BotChip = {
+  name: string
+  avatar: string | null
+  needsYou: number
+  open: number
+  /** Agents of this bot running right now, its own chat included. */
+  running: number
+}
 
 /** A group's tile: its members' faces, in the group's order, and what their items add up to. */
 export type GroupChip = {
@@ -138,19 +193,30 @@ export function allDiscoveredBots(board: Board): string[] {
   return choices(names)
 }
 
-/** The bots in the strip: those with something waiting on you first, then by name. */
+/** The bots in the strip: those with something waiting on you first, then those at work, then by name. */
 function botChips(board: Board): BotChip[] {
-  return choices([...board.items.map((item) => item.bot), ...(board.doneItems ?? []).map((item) => item.bot)])
+  const workers = board.health?.workers ?? []
+  return choices([
+    ...board.items.map((item) => item.bot),
+    ...(board.doneItems ?? []).map((item) => item.bot),
+    ...workers.map((worker) => worker.bot)
+  ])
     .map((name) => {
       const own = board.items.filter((item) => item.bot === name)
       return {
         name,
         avatar: board.avatars[name] ?? null,
         needsYou: waitsOnYou(own, board.loadedAt),
-        open: own.length
+        open: own.length,
+        running: workers.filter((worker) => worker.bot === name).length
       }
     })
-    .sort((a, b) => b.needsYou - a.needsYou || a.name.localeCompare(b.name, language()))
+    .sort(
+      (a, b) =>
+        b.needsYou - a.needsYou ||
+        Number(b.running > 0) - Number(a.running > 0) ||
+        a.name.localeCompare(b.name, language())
+    )
 }
 
 const waitsOnYou = (items: readonly BotItem[], now: number) =>
@@ -219,7 +285,8 @@ export function buildView(board: Board, chosen: Choices): View {
   ]
   const groups = sections.map((group) => {
     const uncapped = chosen.uncapped.includes(group.status)
-    const cap = group.status === 'needs_you' ? NEEDS_YOU_CAP : ROW_CAP
+    const room = chosen.roomFor?.[group.status === 'done' ? 'done' : 'open'] ?? 0
+    const cap = Math.max(group.status === 'needs_you' ? NEEDS_YOU_CAP : ROW_CAP, room)
     const rows = uncapped ? group.items : group.items.slice(0, cap)
     return {
       status: group.status,
