@@ -110,6 +110,11 @@ test('a press on a card that flies means that card, unless another has just flow
   assert.equal(isMeant(frames, pressed('Atlas:1', 239, 20)), true)
   assert.equal(isMeant(frames, pressed('Atlas:1', 239, 20, true)), false)
   assert.equal(isMeant(frames, pressed('Atlas:2', 120, 20)), false)
+  // pressed in the first frame but judged after the card took off: it was alone there, one of two, or not there yet
+  const late = film({ 'Atlas:1': [0, 100], 'Atlas:2': [0, 120] }, { '^Atlas:1': [0, 110], 'Atlas:2': [0, 120] })
+  assert.equal(isMeant(late, pressed('Atlas:1', 112, 8)), true)
+  assert.equal(isMeant(late, pressed('Atlas:1', 130, 8)), false)
+  assert.equal(isMeant(late, pressed('Atlas:1', 145, 8)), false)
 })
 
 test('a press on a card that slides means it once it has been there for a moment, a button once that is still', () => {
@@ -416,6 +421,12 @@ test('no card moves on the screen without the page, so a press finds what shows 
 test('a press that a busy page comes to late is judged by what had shown when it was made', () => {
   // the card was over Marble:528 until 283 ms, and the page looks at a press from 360 ms only at 560
   finished(560, (page) => assert.equal(page.press(page.on('Marble:528'), { late: 200 }), null))
+  // it came there between 240 and 256 ms, and opens only if it had by the time of the press
+  for (const [late, opened] of [
+    [16, 'Willow:529'],
+    [32, null]
+  ] as const)
+    finished(272, (page) => assert.equal(page.press(page.on('Marble:528'), { late }), opened))
 })
 
 test('a card can be pressed right after the person scrolls to it, or an update scrolls along with it', () => {
