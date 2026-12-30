@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { loadBoard, openChat } from './worker'
+import type { Board } from './protocol'
 import { DAY, NOW, inLanguage, item } from './test-fixtures'
 
 const envelope = (result: unknown) => JSON.stringify({ ok: true, result })
@@ -668,6 +669,44 @@ test('a done history that cannot be read keeps what was listed, and a page cut i
   assert.equal((await read()).truncated, undefined)
   steady = { items: Array.from({ length: DONE_LIMIT }, (_, at) => row(100 + at, at / 10)), nextCursor: 'more' }
   assert.deepEqual((await read()).truncated, ['steady'])
+})
+
+test('a bot that cannot be read keeps its open items, and only the host that failed does', async () => {
+  const { loadOpenBoard } = await import('./worker')
+  let down = false
+  const read = async (previous: Board['items'] = []) => {
+    const { board } = await loadOpenBoard(
+      async (args) => {
+        if (args[1] === 'list')
+          return envelope({
+            bots: [{ name: 'steady' }, { name: 'twin' }, { name: 'twin', server: { on: 'build-box' } }]
+          })
+        const remote = args.includes('build-box')
+        if (down && remote) throw new Error('timed out')
+        const number = args.includes('steady') ? 1 : remote || !down ? 7 : 8
+        return envelope({ items: [{ number, status: 'waiting', title: 'Open', createdAt: NOW }] })
+      },
+      async () => ({}),
+      async () => [],
+      { now: NOW, previous }
+    )
+    return board
+  }
+  const first = await read()
+  down = true
+  const second = await read(first.items)
+  const third = await read(second.items)
+  for (const board of [second, third]) {
+    assert.deepEqual(
+      board.items.map((one) => [one.bot, one.source, one.number]),
+      [
+        ['steady', undefined, 1],
+        ['twin', 'local', 8],
+        ['twin', 'build-box', 7]
+      ]
+    )
+    assert.deepEqual(board.failures, [{ bot: 'twin', reason: 'timed out' }])
+  }
 })
 
 test('loadWorkspaceHealth queries local + uncovered paired servers and degrades gracefully on error', async () => {

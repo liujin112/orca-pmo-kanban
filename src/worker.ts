@@ -282,12 +282,13 @@ export type OpenBoardResult = {
 /**
  * Phase A critical path: fetches ONLY open items (high parallelism across bots), bot groups, and
  * size-bounded avatars in parallel — never waiting for Done history or Worktree health.
+ * A bot that cannot be read keeps what `previous` listed for it.
  */
 export async function loadOpenBoard(
   runner: Runner = orcaCli,
   avatars: (names: string[]) => Promise<Board['avatars']> = botAvatars,
   groups: () => Promise<StoredGroup[]> = storedGroups,
-  options: { doneWindowDays?: number; now?: number } = {}
+  options: { doneWindowDays?: number; now?: number; previous?: readonly BotItem[] } = {}
 ): Promise<OpenBoardResult> {
   const now = options.now ?? Date.now()
   const doneWindowDays = normalizeDoneWindowDays(options.doneWindowDays, 0)
@@ -299,16 +300,15 @@ export async function loadOpenBoard(
 
   const [perBot, stored, resolvedAvatars] = await Promise.all([
     runPool(bots, OPEN_PARALLEL, async ({ name: bot, environment }) => {
+      const source = names.filter((n) => n === bot).length > 1 ? (environment ?? 'local') : undefined
       try {
         const found = await openItems(runner, bot, environment, now)
-        if (names.filter((n) => n === bot).length > 1) {
-          for (const item of found.items) item.source = environment ?? 'local'
-        }
+        if (source) for (const item of found.items) item.source = source
         const failure = found.cut ? { bot, reason: t().cutAt(PAGE * MAX_PAGES) } : null
         return { items: found.items, failure }
       } catch (error) {
         return {
-          items: [] as BotItem[],
+          items: (options.previous ?? []).filter((item) => item.bot === bot && item.source === source),
           failure: { bot, reason: error instanceof Error ? error.message : String(error) }
         }
       }
@@ -1544,7 +1544,7 @@ export function createBoardController(deps: BoardControllerDeps) {
             (found) => (latestStoredGroups = found),
             () => latestStoredGroups
           ),
-        { doneWindowDays, now: nowFn() }
+        { doneWindowDays, now: nowFn(), previous: (latestRead ?? cachedSnapshot)?.items ?? [] }
       )
         .then(async (result) => {
           latestBots = result.bots
