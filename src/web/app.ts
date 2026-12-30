@@ -4,7 +4,7 @@
 // dedicated PMO Proposals tab with 4-second undo dispatch, Micro Health Pill, and reliable
 // single/multi-question Needs-you replies across local and paired remote Orca servers.
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact.mjs'
-import { whenLabel } from '../items'
+import { targetOf, whenLabel } from '../items'
 import { t } from '../i18n'
 import { matchSwimlane, resolveSwimlanesState, type StoredSwimlanes } from '../swimlanes'
 import type {
@@ -1787,8 +1787,7 @@ export function App({
         const hadFocus = at >= 0 && rows[at]!.closest('li')?.contains(document.activeElement)
         const response = await orca.plugin.request('item.answer', {
           number: item.number,
-          bot: item.bot,
-          source: item.source,
+          ...targetOf(item),
           questionId: item.questionId,
           answers
         })
@@ -1824,7 +1823,7 @@ export function App({
           bot: proposal.bot,
           title: proposal.title,
           prompt: proposal.prompt,
-          environment: proposal.environment
+          ...(proposal.environment === undefined ? {} : { environment: proposal.environment })
         })
         if (res.dispatched) {
           setProposalsState((prev) =>
@@ -1909,7 +1908,7 @@ export function App({
     if (details[key]?.status === 'ready') return
     setDetails((all) => ({ ...all, [key]: { status: 'loading' } }))
     try {
-      const detail = await orca.plugin.request('item.show', { number: item.number, bot: item.bot, source: item.source })
+      const detail = await orca.plugin.request('item.show', { number: item.number, ...targetOf(item) })
       setDetails((all) => ({ ...all, [key]: { status: 'ready', detail } }))
     } catch (failure) {
       const reason = failure instanceof Error ? failure.message : String(failure)
@@ -1921,7 +1920,7 @@ export function App({
     if (!item.chatId) return
     const key = itemKey(item)
     try {
-      const answer = await orca.plugin.request('chat.open', { chatId: item.chatId, bot: item.bot, source: item.source })
+      const answer = await orca.plugin.request('chat.open', { chatId: item.chatId, ...targetOf(item) })
       setOpenNote(answer.opened ? null : { key, text: answer.reason ?? t().panel.chatNotOpened })
     } catch (failure) {
       setOpenNote({ key, text: failure instanceof Error ? failure.message : String(failure) })
@@ -1956,9 +1955,7 @@ export function App({
   async function snooze(item: BotItem, until: number | null): Promise<void> {
     if (until !== null) markSeen(item)
     try {
-      setOpenBoard(
-        await orca.plugin.request('item.snooze', { number: item.number, until, bot: item.bot, source: item.source })
-      )
+      setOpenBoard(await orca.plugin.request('item.snooze', { number: item.number, until, ...targetOf(item) }))
       if (until !== null) setExpanded(null)
     } catch (failure) {
       setOpenNote({ key: itemKey(item), text: failure instanceof Error ? failure.message : String(failure) })

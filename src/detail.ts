@@ -15,8 +15,9 @@ type RawEvent = {
   data?: Record<string, unknown> | null
 }
 type RawDecision = { question?: unknown; replies?: { label?: unknown; recommended?: unknown }[] }
-type RawShow = {
+export type RawShow = {
   item?: {
+    owner?: { name?: unknown } | null
     description?: unknown
     question?: { text?: unknown; gist?: unknown; decisions?: RawDecision[] } | null
   }

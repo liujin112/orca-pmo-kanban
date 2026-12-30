@@ -414,7 +414,7 @@ export function buildBotSendArgs(params: {
   type: 'handoff' | 'question' | 'status'
   subject: string
   body: string
-  itemNumber?: number
+  itemNumber?: number | undefined
   environment?: string | null
   routeMode?: 'on' | 'environment'
 }): string[] {

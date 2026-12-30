@@ -1,4 +1,5 @@
 import { assert, test } from 'orca/testing'
+import type { PluginRequests } from 'orca'
 import {
   linkedPrs,
   ageLabel,
@@ -10,9 +11,30 @@ import {
   shorten,
   groupItems,
   needsYou,
+  targetOf,
   toBotItem
 } from './items'
 import { DAY, NOW, inLanguage, item } from './test-fixtures'
+
+/** Orca's own rule for what a panel may send: JSON, where a key holding `undefined` is no JSON at all. */
+const isJson = (value: unknown): boolean =>
+  value === null ||
+  typeof value === 'string' ||
+  typeof value === 'boolean' ||
+  (typeof value === 'number' && Number.isFinite(value)) ||
+  (typeof value === 'object' && Object.values(value).every(isJson))
+
+test('a request about an item is JSON, and names the host only when two bots share the name', () => {
+  const alone = { number: 216, ...targetOf(item({ number: 216, bot: 'Atlas' })) }
+  assert.ok(isJson(alone))
+  assert.deepEqual(Object.keys(alone), ['number', 'bot'])
+  const shared = { number: 216, ...targetOf(item({ number: 216, bot: 'Atlas', source: 'build-mac' })) }
+  assert.ok(isJson(shared))
+  assert.deepEqual(shared, { number: 216, bot: 'Atlas', source: 'build-mac' })
+  // @ts-expect-error exactOptionalPropertyTypes must stay on: this is the request Orca refused as "input: Invalid input"
+  const refused: PluginRequests['item.show']['input'] = { number: 216, bot: 'Atlas', source: undefined }
+  assert.equal(isJson(refused), false)
+})
 
 test('groups come in a fixed order: needs you, in progress, waiting, planned', () => {
   const groups = groupItems([

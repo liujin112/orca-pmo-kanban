@@ -455,8 +455,10 @@ test("an item of a paired server's bot is shown and answered on that server", as
       })
     return envelope({ sent: true })
   }
-  await showItem(runner, 76, 'build-mac')
+  await showItem(runner, 76, 'build-mac', 'Reviewer')
   assert.deepEqual(calls[0], ['bot', 'item', 'show', '76', '--environment', 'build-mac', '--json'])
+  // every host numbers its own items: a card never shows another bot's item under the same number
+  await assert.rejects(showItem(runner, 76, null, 'Cofounder'), /76 appartient ici à Reviewer/)
   calls.length = 0
   assert.deepEqual(await answerItem(runner, 76, [{ question: 'Q', reply: 'Oui' }], null, 'build-mac'), {
     sent: true,

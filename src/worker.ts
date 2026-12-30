@@ -17,7 +17,7 @@ import {
   toDoneBotItem,
   type RawItem
 } from './items.ts'
-import { toItemDetail } from './detail.ts'
+import { toItemDetail, type RawShow } from './detail.ts'
 import { emptyHealth, parseWorktreeHealth, type RawWorktreePs } from './health.ts'
 import { resolveLanguage, setLanguage, t } from './i18n.ts'
 import {
@@ -506,9 +506,17 @@ export async function showItemRaw<T extends { events?: unknown[] }>(
   return { ...first, events }
 }
 
-export async function showItem(runner: Runner, number: number, environment: Environment = null): Promise<ItemDetail> {
-  const detail = toItemDetail(await showItemRaw(runner, number, environment, SHOW_TIMEOUT_MS))
-  return enforceDetailBudget(detail, MAX_RPC_BYTES)
+/** An item is asked for by number, and each host numbers its own: another bot's item is never shown as this one. */
+export async function showItem(
+  runner: Runner,
+  number: number,
+  environment: Environment = null,
+  expectedBot?: string
+): Promise<ItemDetail> {
+  const raw = await showItemRaw<RawShow>(runner, number, environment, SHOW_TIMEOUT_MS)
+  const owner = raw.item?.owner?.name
+  if (expectedBot && typeof owner === 'string' && owner !== expectedBot) throw new Error(t().otherOwner(number, owner))
+  return enforceDetailBudget(toItemDetail(raw), MAX_RPC_BYTES)
 }
 
 /** One question of the item and the reply the person chose or wrote for it. */
@@ -1823,19 +1831,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('proposal.restore', ({ id }) => controller.restoreProposal(id))
   orca.panels.handle('board.openWide', () => openWideBoard(orcaCli, orca, panelOpener.resolveKey))
 
-  orca.panels.handle('item.answer', async ({ number, answers, bot, source, questionId }) => {
+  orca.panels.handle('item.answer', async (request) => {
+    const { number, answers, bot, source, questionId } = request
     const sent = await controller.readAnswered()
     const compositeKey = bot ? itemKey({ bot, number, source }) : String(number)
     const already = sent[compositeKey]?.question ?? sent[String(number)]?.question ?? null
     let env: Environment = null
     try {
-      env = await controller.where({ bot, number, source })
+      env = await controller.where(request)
       const result = await answerItem(orcaCli, number, answers, already, env, bot, questionId)
       if (!result.sent) {
-        orca.log(
-          `item.answer refused (#${number}, bot=${bot ?? '?'}, env=${env ?? 'local'}): ${result.reason ?? 'unknown'}`
-        )
-        return { sent: false, reason: result.reason }
+        const reason = result.reason ?? t().panel.notSent
+        orca.log(`item.answer refused (#${number}, bot=${bot ?? '?'}, env=${env ?? 'local'}): ${reason}`)
+        return { sent: false, reason }
       }
       if (result.question) {
         const latestRead = controller.getLatestRead()
@@ -1878,17 +1886,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     return controller.republishCurrent()
   })
 
-  orca.panels.handle('item.show', async ({ number, bot, source }) =>
-    showItem(orcaCli, number, await controller.where({ bot, number, source }))
+  orca.panels.handle('item.show', async (request) =>
+    showItem(orcaCli, request.number, await controller.where(request), request.bot)
   )
 
-  orca.panels.handle('chat.open', async ({ chatId, bot, source }) =>
+  orca.panels.handle('chat.open', async (request) =>
     openChat(
       orcaCli,
       (workspaceId) => orca.host.call('workspace.open', { workspaceId }),
-      chatId,
+      request.chatId,
       controller.getStoredGroups(),
-      await controller.where({ bot, chatId, source }),
+      await controller.where(request),
       async () => (await orca.host.call('workspace.list', undefined)).workspaces
     )
   )
@@ -1920,7 +1928,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('item.focus', (request) => {
-    orca.panels.post('item.focus', { number: request.number, open: request.open ?? [], unfold: request.unfold })
+    orca.panels.post('item.focus', { ...request, open: request.open ?? [] })
     return { posted: true }
   })
 }
