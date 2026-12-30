@@ -17,14 +17,15 @@ document.body.append(root)
 const VALID_VIEWS = new Set<ViewMode>(['inbox', 'lanes', 'pmo', 'overview', 'kanban', 'swimlanes'])
 
 async function draw(): Promise<void> {
-  const [langSetting, viewSetting] = await Promise.all([
+  const [langSetting, viewSetting, motion] = await Promise.all([
     orca.settings.get('language').catch(() => undefined),
-    orca.settings.get('defaultView').catch(() => undefined)
+    orca.settings.get('defaultView').catch(() => undefined),
+    orca.settings.get('motion').catch(() => undefined)
   ])
   setLanguage(resolveLanguage(langSetting))
   const defaultView: ViewMode =
     typeof viewSetting === 'string' && VALID_VIEWS.has(viewSetting as ViewMode) ? (viewSetting as ViewMode) : 'inbox'
-  render(html`<${App} key=${language()} surface="panel" defaultView=${defaultView} />`, root)
+  render(html`<${App} key=${language()} surface="panel" defaultView=${defaultView} motion=${motion !== false} />`, root)
 }
 
 orca.settings.onDidChange(() => void draw())

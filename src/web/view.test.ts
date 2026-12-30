@@ -10,7 +10,8 @@ import {
   NEEDS_YOU_CAP,
   prSummary,
   ROW_CAP,
-  snoozeChoices
+  snoozeChoices,
+  withDone
 } from './view'
 
 const board = (items: Board['items'], avatars: Board['avatars'] = {}, groups: Board['groups'] = []): Board => ({
@@ -386,4 +387,30 @@ test('buildSwimlanesView supports auto bot-groups mode and custom swimlanes mode
   assert.equal(custom.lanes[0]!.name, 'Product & UI')
   assert.equal(custom.lanes[1]!.isUnassigned, true)
   assert.equal(custom.lanes[1]!.counts.total, 2)
+})
+
+test('an item that both lists name is shown once, where it was last seen to be', () => {
+  const done = (number: number, closedAt: number, source?: string) =>
+    item({ number, status: 'done', closedAt, ...(source ? { source } : {}) })
+  const open = {
+    ...board([
+      item({ number: 1 }),
+      item({ number: 2 }),
+      item({ number: 7, source: 'local' }),
+      item({ number: 7, source: 'build-box' })
+    ]),
+    doneItems: [done(9, NOW - DAY)],
+    doneWindowDays: 7
+  }
+  const shown = (merged: Board) => [merged.items, merged.doneItems!].map((list) => list.map((one) => one.number))
+  assert.deepEqual(shown(withDone(open, null)), [[1, 2, 7, 7], [9]])
+  // 1 closed after the open list was read; 2 had closed before, so it was opened again
+  const later = { doneItems: [done(1, NOW + 1), done(2, NOW - 1)], doneWindowDays: 7, loadedAt: NOW + 2 }
+  assert.deepEqual(shown(withDone(open, later)), [[2, 7, 7], [1]])
+  // the same number on another host is another item
+  const remote = withDone(open, { ...later, doneItems: [done(7, NOW + 1, 'build-box')] })
+  assert.deepEqual(
+    [remote.items.map((one) => one.source), remote.doneItems!.map((one) => one.source)],
+    [[undefined, undefined, 'local'], ['build-box']]
+  )
 })

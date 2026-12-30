@@ -21,7 +21,10 @@ let currentDoc: BoardDoc = { ...DEFAULT_BOARD_DOC }
 let sessionChange: ((next: BoardDoc) => void) | null = null
 
 async function draw(): Promise<void> {
-  const langSetting = await orca.settings.get('language').catch(() => undefined)
+  const [langSetting, motion] = await Promise.all([
+    orca.settings.get('language').catch(() => undefined),
+    orca.settings.get('motion').catch(() => undefined)
+  ])
   setLanguage(resolveLanguage(langSetting))
   render(
     html`<${App}
@@ -29,6 +32,7 @@ async function draw(): Promise<void> {
       surface="editor"
       defaultView=${currentDoc.view}
       initialShowDone=${currentDoc.showDone}
+      motion=${motion !== false}
       onSurfaceStateChange=${(next: { view: BoardDoc['view']; showDone: boolean }) => {
         currentDoc = { version: 1, view: next.view, showDone: next.showDone }
         sessionChange?.(currentDoc)

@@ -29,6 +29,7 @@ import { createUndoQueue, itemKey, UNDO_MS, type DeliveryState, type QueueEntry 
 import { OverviewView } from './overview'
 import { HealthStrip } from './health-strip'
 import { parseInline, parseMarkdown, type Inline } from './markdown'
+import { Glide, restTop, settle } from './motion'
 import { PmoView, PmoWideBar } from './pmo-view'
 import { SwimlaneModal } from './swimlane-modal'
 import {
@@ -49,6 +50,7 @@ import {
   snoozeChoices,
   toBoardDocView,
   WIDE_PX,
+  withDone,
   type BotChip,
   type Choices,
   type GroupChip,
@@ -71,6 +73,7 @@ function shownReplies<Reply extends { recommended: boolean }>(replies: Reply[]):
     MAX_REPLIES
   )
 }
+const LESS_MOTION = '(prefers-reduced-motion: reduce)'
 const FIRST_READ_RETRIES = 2
 const RETRY_AFTER_MS = 1_500
 const NON_RETRYABLE_ERROR = /more than 1 mib|too_large|too large|invalid_request|unknown_method|not_permitted/i
@@ -86,6 +89,8 @@ const PATHS = {
   sliders: ['M4 21v-7', 'M4 10V3', 'M12 21v-9', 'M12 8V3', 'M20 21v-5', 'M20 12V3', 'M1 14h6', 'M9 8h6', 'M17 16h6'],
   maximize: ['M15 3h6v6', 'M9 21H3v-6', 'M21 3l-7 7', 'M3 21l7-7'],
   clock: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M12 7v5l3 2'],
+  still: ['M11 5h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z'],
+  motion: ['M11 5h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z', 'M2 8h3', 'M1 12h4', 'M2 16h3'],
   check: ['M20 6 9 17l-5-5'],
   star: [
     'M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z'
@@ -1072,6 +1077,7 @@ function Row({
       class="item"
       data-item-key=${key}
       data-number=${item.number}
+      data-status=${item.status}
       aria-expanded=${expanded}
       title=${`${item.number} ${item.title}${ask ? `\n${ask}` : ''}`}
       onClick=${onToggle}
@@ -1276,6 +1282,7 @@ function KanbanCard({
       class="item kcard-btn"
       data-item-key=${key}
       data-number=${item.number}
+      data-status=${item.status}
       aria-expanded=${expanded}
       title=${`${item.number} ${item.title}${ask ? `\n${ask}` : ''}`}
       onClick=${onToggle}
@@ -1503,11 +1510,13 @@ export function App({
   surface = 'panel',
   defaultView = 'inbox',
   initialShowDone,
+  motion = true,
   onSurfaceStateChange
 }: {
   surface?: 'panel' | 'editor'
   defaultView?: ViewMode
   initialShowDone?: boolean
+  motion?: boolean
   onSurfaceStateChange?: (next: { view: ViewMode; showDone: boolean }) => void
 }) {
   const initialState = resolveTabState(defaultView)
@@ -1552,7 +1561,7 @@ export function App({
   const [doneState, setDoneState] = useState<DonePayload | null>(null)
   const [healthState, setHealthState] = useState<WorkspaceHealth | undefined>(undefined)
   const [proposalsState, setProposalsState] = useState<ProposalsPayload | null>(null)
-  const [doneLoading, setDoneLoading] = useState(false)
+  const [doneLoading, setDoneLoading] = useState(true)
   const [healthLoading, setHealthLoading] = useState(false)
   const [proposalsLoading, setProposalsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -1560,11 +1569,7 @@ export function App({
 
   const board = useMemo<Board | null>(() => {
     if (!openBoard) return null
-    const merged: Board = {
-      ...openBoard,
-      doneItems: doneState?.doneItems ?? openBoard.doneItems ?? [],
-      doneWindowDays: doneState?.doneWindowDays ?? openBoard.doneWindowDays ?? 0
-    }
+    const merged = withDone(openBoard, doneState)
     const activeHealth = healthState ?? openBoard.health
     if (activeHealth) merged.health = activeHealth
     return merged
@@ -1658,6 +1663,19 @@ export function App({
     const next = !showDone
     setShowDone(next)
     persistUiState(activeTab, wideLayout, next)
+  }
+
+  const [lessMotion, setLessMotion] = useState(() => matchMedia(LESS_MOTION).matches)
+  useEffect(() => {
+    const system = matchMedia(LESS_MOTION)
+    const update = () => setLessMotion(system.matches)
+    system.addEventListener('change', update)
+    return () => system.removeEventListener('change', update)
+  }, [])
+  function toggleMotion(): void {
+    if (lessMotion) return say(t().panel.motion.system)
+    // Orca tells every open board, this one too, and each reads the setting again
+    orca.settings.set('motion', !motion).catch((failure) => say(reasonOf(failure), true))
   }
 
   // Load and sync swimlanes from `orca.storage` + `swimlanesJson` plugin setting
@@ -1961,12 +1979,16 @@ export function App({
     return entry
   }
 
+  const hold = useRef<(() => void) | null>(null)
   function toggleItem(item: BotItem): void {
     const key = itemKey(item)
     // a card that folds above this one, or a column that widens, must not move it from under the pointer
-    const topOf = () => cardButton(key)?.getBoundingClientRect().top
-    const top = topOf()
-    if (top !== undefined) requestAnimationFrame(() => window.scrollBy(0, (topOf() ?? top) - top))
+    const top = cardButton(key)?.getBoundingClientRect().top
+    if (top !== undefined)
+      hold.current = () => {
+        const card = cardButton(key)
+        if (card) window.scrollBy(0, restTop(card) - top)
+      }
     if (expanded === key) return setExpanded(null)
     markSeen(item)
     setExpanded(key)
@@ -2144,7 +2166,10 @@ export function App({
       return
     }
     if (expanded !== k) toggleItem(item)
-    focusTimer.current = setTimeout(() => cardButton(k)?.closest('li')?.scrollIntoView({ block: 'start' }), 100)
+    focusTimer.current = setTimeout(() => {
+      settle()
+      cardButton(k)?.closest('li')?.scrollIntoView({ block: 'start' })
+    }, 100)
   }, [focus, board])
 
   // Load once on mount, then rely on worker pushes; catch up when the user returns to a stale panel.
@@ -2227,6 +2252,7 @@ export function App({
       const move = (step: number) => {
         const next = rows[at < 0 ? (step > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + step))]
         if (!next) return
+        settle()
         next.focus()
         next.scrollIntoView({ block: 'nearest' })
         setSelected(next.dataset.itemKey ?? null)
@@ -2263,6 +2289,7 @@ export function App({
 
   const strings = t().panel
   const isRefreshing = loading || Boolean(openBoard?.refreshing)
+  const moving = motion && !lessMotion
 
   const activeProposalsCount = useMemo(() => countActivePmoItems(proposalsState), [proposalsState])
 
@@ -2340,6 +2367,16 @@ export function App({
           : null
       }
       <button
+        class=${`icon-button tiny${moving ? ' on' : ''}`}
+        aria-label=${strings.motion.label}
+        aria-pressed=${moving}
+        aria-disabled=${lessMotion}
+        title=${lessMotion ? strings.motion.system : motion ? strings.motion.on : strings.motion.off}
+        onClick=${toggleMotion}
+      >
+        <${Icon} name=${moving ? 'motion' : 'still'} size=${13} />
+      </button>
+      <button
         class=${`icon-button tiny${customLanes.length ? ' on' : ''}`}
         aria-label=${strings.swimlanes.configure}
         title=${strings.swimlanes.configure}
@@ -2365,9 +2402,11 @@ export function App({
 
   const displayNow = Math.max(board.loadedAt, clockNow)
   const doneWindowDays = board.doneWindowDays ?? 0
+  // the first read only: later ones keep what is listed, and a refresh must not make room for a spinner
+  const readingDone = doneLoading && doneState === null
   /** Still unread, or a floor when one of these bots finished more than is listed. */
   const doneCount = (items: BotItem[], bots = (!filterActive && doneState?.truncated) || []): number | string => {
-    if (doneLoading && doneState === null) return '…'
+    if (readingDone) return '…'
     const more = doneState?.truncated?.some((bot) => bots.includes(bot) || items.some((item) => item.bot === bot))
     return more ? `${items.length}+` : items.length
   }
@@ -2569,17 +2608,15 @@ export function App({
     }
   }
 
-  /** The statuses of the whole board or of one lane. All fit the width: an empty one takes only its heading. */
+  /** The statuses of the whole board or of one lane. All fit the width, and an empty one keeps its share of it. */
   const renderStatuses = (items: Record<ItemStatus, BotItem[]>, lane?: SwimlaneBucket) => {
     const filled = STATUSES.filter((status) => items[status].length > 0)
     const done = recentDone(lane?.id ?? '', items.done)
     const beside = doneShown && layout.doneBeside && filled.length > 0
     const columns: ItemStatus[] = layout.columns === 4 && filled.length ? [...STATUSES] : [...filled]
-    const track = (status: ItemStatus) => {
-      if (!items[status].length) return 'auto'
-      // an open card gets the room to be read and answered in
-      return `minmax(0,${items[status].some((item) => itemKey(item) === expanded) ? 2 : 1}fr)`
-    }
+    // an open card gets the room to be read and answered in
+    const track = (status: ItemStatus) =>
+      `minmax(0,${items[status].some((item) => itemKey(item) === expanded) ? 2 : 1}fr)`
     const tracks =
       layout.columns === 4
         ? [...columns, ...(beside ? (['done'] as const) : [])].map(track).join(' ')
@@ -2611,7 +2648,7 @@ export function App({
           </section>`
       )}
       ${
-        doneShown && (beside || items.done.length || doneLoading)
+        doneShown && (beside || items.done.length || readingDone)
           ? html`<section class=${`kcol kcol-done${beside ? '' : ' whole'}`} key="done">
               ${heading('done')}
               ${
@@ -2623,7 +2660,7 @@ export function App({
                     >
                       ${done.rows.map((item) => renderRow(item, false, lane ? null : laneTagFor(item)))}
                     </ul>`
-                  : doneLoading
+                  : readingDone
                     ? html`<p class="kcol-empty loading-pill muted" role="status">
                         <span class="sync-dot"></span>${strings.loadingDone}
                       </p>`
@@ -2706,7 +2743,7 @@ export function App({
             />`
       }
       ${
-        shownStatuses.every((status) => !boardStatuses[status].length) && !doneLoading && !swimlanesView.lanes.length
+        shownStatuses.every((status) => !boardStatuses[status].length) && !readingDone && !swimlanesView.lanes.length
           ? renderEmpty()
           : byStatus
             ? renderStatuses(boardStatuses)
@@ -2716,6 +2753,14 @@ export function App({
     </div>`
 
   return html`<main ref=${mainRef} class=${isWide ? 'is-wide' : 'is-narrow'}>
+    <${Glide}
+      on=${moving}
+      view=${[
+        ...[activeTab, wideLayout, scope, query, showDone, showPmoCarriers, customLanes],
+        ...[board.fromCache, !doneState, !healthState, !proposalsState, seenState]
+      ]}
+      hold=${hold}
+    />
     <div class="head">
       ${topBar}
       ${

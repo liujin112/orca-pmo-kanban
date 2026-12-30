@@ -1046,6 +1046,8 @@ export const PANEL_ACTIVE_MS = 4 * 60_000
 export const SETTLE_MS = 3_000
 export const FRESH_MS = 15_000
 export const DONE_TTL_MS = 90_000
+/** How long a board that lost an item waits for Done, so that the item goes there in one step. */
+export const DONE_FIRST_MS = 2_000
 export const HEALTH_TTL_MS = 45_000
 export const PROPOSALS_TTL_MS = 30_000
 export const SNOOZES_KEY = 'pmo:snoozes'
@@ -1075,6 +1077,7 @@ export type BoardControllerDeps = {
   now?: () => number
   freshMs?: number
   doneTtlMs?: number
+  doneFirstMs?: number
   healthTtlMs?: number
   proposalsTtlMs?: number
   idlePollMs?: number
@@ -1114,6 +1117,7 @@ export function createBoardController(deps: BoardControllerDeps) {
   const nowFn = deps.now ?? Date.now
   const freshMs = deps.freshMs ?? FRESH_MS
   const doneTtlMs = deps.doneTtlMs ?? DONE_TTL_MS
+  const doneFirstMs = deps.doneFirstMs ?? DONE_FIRST_MS
   const healthTtlMs = deps.healthTtlMs ?? HEALTH_TTL_MS
   const proposalsTtlMs = deps.proposalsTtlMs ?? PROPOSALS_TTL_MS
   const idlePollMs = deps.idlePollMs ?? IDLE_POLL_MS
@@ -1531,6 +1535,17 @@ export function createBoardController(deps: BoardControllerDeps) {
     void refreshProposals(options)
   }
 
+  /** An item gone from the open list most likely closed: Done is read again now, not once its TTL is over. */
+  async function readDoneFirst(next: Board): Promise<void> {
+    const open = new Set(next.items.map(itemKey))
+    const lost = latestRead?.items.some((item) => !open.has(itemKey(item)))
+    if (!lost || !hasActivePanel() || !latestBots.length || doneWindowDays <= 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tooLong = new Promise((resolve) => (timer = setTimeout(resolve, doneFirstMs)))
+    await Promise.race([refreshDone({ force: true }), tooLong])
+    clearTimeout(timer)
+  }
+
   function refreshPhaseA(options: { triggerPhaseB?: boolean; forcePhaseB?: boolean } = {}): Promise<Board> {
     const shouldEnrich = Boolean(options.triggerPhaseB)
     const forcePhaseB = Boolean(options.forcePhaseB)
@@ -1550,6 +1565,7 @@ export function createBoardController(deps: BoardControllerDeps) {
           latestBots = result.bots
           latestStoredGroups = result.storedGroups
           latestShownGroups = result.shownGroups
+          await readDoneFirst(result.board)
           const published = await publishOpen(result.board)
           return published
         })
@@ -1805,7 +1821,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       return controller.refreshBackground('startup')
     })
 
-  orca.settings.onDidChange(() => {
+  orca.settings.onDidChange(({ key }) => {
+    // the board alone reads this one, and nothing it shows has changed
+    if (key === 'motion') return
     void applySettings().then(() => controller.refreshBackground('settings'))
   })
 

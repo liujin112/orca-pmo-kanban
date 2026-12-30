@@ -911,6 +911,61 @@ test('a board on screen is told once that Orca stopped answering, and again when
   )
 })
 
+test('an item that finished reaches Done before it leaves the open list, and a slow Done read holds nothing up', async () => {
+  const { createBoardController } = await import('./worker')
+  let clock = NOW
+  let open = [1, 2, 3]
+  let doneRead: Promise<unknown> = Promise.resolve()
+  let doneCalls = 0
+  const pushes: string[] = []
+  const controller = createBoardController({
+    runner: async (args) => {
+      if (args[1] === 'list') return envelope({ bots: [{ name: 'frontend-bot' }] })
+      if (args[0] === 'worktree') return envelope({ worktrees: [] })
+      const status = args.includes('--status') ? 'done' : 'in_progress'
+      if (status === 'done') {
+        doneCalls++
+        await doneRead
+      }
+      const numbers = status === 'done' ? [1, 2, 3].filter((number) => !open.includes(number)) : open
+      const closed = status === 'done' ? { closedAt: clock } : {}
+      return envelope({ items: numbers.map((number) => ({ number, status, title: 'T', createdAt: NOW, ...closed })) })
+    },
+    avatars: async () => ({}),
+    groups: async () => [],
+    storage: memoryStorage(),
+    onBoardChanged: (board) => pushes.push(`open ${board.items.map((one) => one.number)}`),
+    onDoneChanged: (done) => pushes.push(`done ${done.doneItems.map((one) => one.number)}`),
+    onHealthChanged: () => undefined,
+    now: () => clock,
+    doneFirstMs: 20,
+    panelActiveMs: 60_000,
+    idlePollMs: 0
+  })
+  const poll = async () => {
+    pushes.length = doneCalls = 0
+    clock += 15_000
+    await controller.refreshBackground('poll')
+    return [...pushes]
+  }
+  await controller.getBoardForPanel()
+  await controller.getDoneForPanel()
+  assert.deepEqual([await poll(), doneCalls], [[], 0])
+  open = [2, 3]
+  assert.deepEqual([await poll(), doneCalls], [['done 1', 'open 2,3'], 1])
+  const hangs = deferred<void>()
+  doneRead = hangs.promise
+  open = [3]
+  assert.deepEqual([await poll(), doneCalls], [['open 3'], 1])
+  hangs.resolve()
+  await controller.getDoneForPanel(true)
+  assert.equal(pushes.at(-1), 'done 2,1')
+  // nobody looks: the status bar alone needs no Done
+  clock += 60_000
+  open = []
+  assert.deepEqual([await poll(), doneCalls], [['open '], 0])
+})
+
 test('instant cached snapshot paint returns immediately while coalescing concurrent background refreshes', async () => {
   const { BOARD_CACHE_KEY, createBoardController } = await import('./worker')
 

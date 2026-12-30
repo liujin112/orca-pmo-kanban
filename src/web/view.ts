@@ -7,6 +7,7 @@ import {
   compareItems,
   groupItems,
   isSnoozed,
+  itemKey,
   needsYou,
   STATUSES,
   whenLabel
@@ -17,6 +18,7 @@ import { buildSwimlaneBuckets, resolveEffectiveSwimlanes, type SwimlaneBucket } 
 import type {
   Board,
   BotItem,
+  DonePayload,
   ItemStatus,
   LinkedPr,
   PrimaryTab,
@@ -76,6 +78,23 @@ export function listRoom(width: number, height: number): { open: number; done: n
   // the bars and a few open items take about 560px of a tall window, Done gets the rest
   const rows = Math.max(open, Math.floor((height - 560) / ROW_PX))
   return { open, done: rows * Math.floor(width / DONE_COLUMN_PX) }
+}
+
+/**
+ * The board with its finished items. The two lists are read apart, so an item can be in both for a while:
+ * it is finished if it closed after the open list was read, else it is open again.
+ */
+export function withDone(open: Board, done: DonePayload | null): Board {
+  const finished = done?.doneItems ?? open.doneItems ?? []
+  const closed = new Set(finished.filter((item) => (item.closedAt ?? 0) > open.loadedAt).map(itemKey))
+  const items = open.items.filter((item) => !closed.has(itemKey(item)))
+  const still = new Set(items.map(itemKey))
+  return {
+    ...open,
+    items,
+    doneItems: finished.filter((item) => !still.has(itemKey(item))),
+    doneWindowDays: done?.doneWindowDays ?? open.doneWindowDays ?? 0
+  }
 }
 
 /** A status group, or the items set aside until a later day, whatever their status. */

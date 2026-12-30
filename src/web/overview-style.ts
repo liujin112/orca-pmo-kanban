@@ -1,5 +1,5 @@
 export const OVERVIEW_CSS = `
-/* The fourth tab and live count badges must leave room for all three actions. */
+/* The fourth tab and live count badges must leave room for all four actions. */
 main .topbar { height:auto; flex-wrap:wrap; padding:3px 0; }
 main .top-tabs { flex:1 1 auto; flex-wrap:wrap; }
 main .top-actions { margin-inline-start:auto; }
@@ -13,7 +13,7 @@ main .top-actions { margin-inline-start:auto; }
   main .top-tabs { gap:0; }
   main .top-tab:not(:first-child) .tab-badge { display:none }
 }
-@media(max-width:325px){
+@media(max-width:350px){
   main .top-tab { font-size:11px; padding-inline:3px; }
   main .icon-button.tiny { width:21px; }
 }

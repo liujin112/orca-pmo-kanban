@@ -277,6 +277,12 @@ const en = {
     chatNotOpened: 'The chat could not be opened',
     refresh: 'Refresh',
     refreshing: 'Refreshing…',
+    motion: {
+      label: 'Card motion',
+      on: 'Card motion is on: items glide to their new place. Click to turn it off.',
+      off: 'Card motion is off. Click to turn it on.',
+      system: 'Card motion is off because your system asks for reduced motion.'
+    },
     loadingDone: 'Loading recent done…',
     doneLoadingPill: (days: number) => `Done (${days}d) …`,
     readFailed: 'The items could not be read.',
@@ -652,6 +658,12 @@ const zh: Strings = {
     chatNotOpened: '未能打开该对话',
     refresh: '刷新',
     refreshing: '正在刷新…',
+    motion: {
+      label: '卡片动效',
+      on: '动效已开启：事项换位置时会滑过去。点击关闭',
+      off: '动效已关闭。点击开启',
+      system: '系统设置了「减少动态效果」，动效不会播放'
+    },
     loadingDone: '正在加载近期已完成…',
     doneLoadingPill: (days) => `已完成 (${days}天) …`,
     readFailed: '读取事项失败。',
@@ -977,6 +989,12 @@ const fr: Strings = {
     chatNotOpened: "Le chat n'a pas pu être ouvert",
     refresh: 'Rafraîchir',
     refreshing: 'Actualisation…',
+    motion: {
+      label: 'Animation des cartes',
+      on: "Animation activée : les cartes glissent vers leur nouvelle place. Clique pour l'arrêter.",
+      off: "Animation désactivée. Clique pour l'activer.",
+      system: 'Animation désactivée : ton système demande de réduire les animations.'
+    },
     loadingDone: 'Chargement des terminées…',
     doneLoadingPill: (days) => `Terminées (${days} j) …`,
     readFailed: "Les cartes n'ont pas pu être lues.",
@@ -1190,6 +1208,12 @@ const ko: Strings = {
     chatNotOpened: '채팅을 열지 못했습니다.',
     refresh: '새로 고침',
     refreshing: '새로 고치는 중…',
+    motion: {
+      label: '카드 움직임',
+      on: '카드 움직임이 켜져 있습니다. 항목이 새 자리로 미끄러져 이동합니다. 클릭하면 끕니다.',
+      off: '카드 움직임이 꺼져 있습니다. 클릭하면 켭니다.',
+      system: '시스템에서 동작 줄이기를 사용 중이라 카드가 움직이지 않습니다.'
+    },
     loadingDone: '최근 완료 불러오는 중…',
     doneLoadingPill: (days) => `완료 (${days}일) …`,
     readFailed: '항목을 읽지 못했습니다.',

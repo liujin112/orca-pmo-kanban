@@ -755,7 +755,12 @@ var ce = function (e, n, _, t) {
         ? n
         : n[0]
     )
-  }.bind(a)
+  }.bind(function () {
+    // changed from the original: htm keeps the static parts it made for good, and this Preact links them to the
+    // first page they were on, and from there to every card removed since; 3 tells htm to make them anew
+    this[0] = 3
+    return a.apply(null, arguments)
+  })
 export {
   a as h,
   fe as html,

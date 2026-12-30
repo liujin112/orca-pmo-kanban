@@ -108,6 +108,13 @@
         "enumLabels": ["Inbox", "Lanes", "PMO", "Work overview"]
       },
       {
+        "key": "motion",
+        "title": "Card motion",
+        "description": "Items glide to their new place when they change status or finish. The card button at the top right of the board is the same switch. Always off while the system asks for reduced motion.",
+        "type": "boolean",
+        "default": true
+      },
+      {
         "key": "interceptTasksView",
         "title": "Open PMO Kanban from Tasks",
         "description": "When enabled, clicking Tasks in the left rail or running its shortcut opens PMO Kanban instead. Turn off to pass through to Orca's built-in Tasks view.",
